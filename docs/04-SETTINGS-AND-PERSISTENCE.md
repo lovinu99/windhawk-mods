@@ -122,7 +122,8 @@ Theme preset / hex overrides. Live keys consumed by `SharedTheme` migration/sync
 Per-module toggles and module-specific settings. `I2_Modules.Language` is **English-only** (no multilingual table).
 | Key | Line anchor | Meaning |
 |---|---|---|
-| `I2_Modules.Media` | L129563 | Media module. |
+| `I2_Modules.Media` | L129567 | Media module. |
+| `I2_Modules.MediaPopupMinDurationSec` | L490, L129569 | Track-change popup minimum duration in seconds (default `60`, range `0..3600`, `0` disables). Ignores short clips/Shorts/Reels/ads; livestreams (`endTicks <= 0`) still trigger. |
 | `I2_Modules.Volume` | L129565 | Volume module. |
 | `I2_Modules.Brightness` | L129570 | Brightness module. |
 | `I2_Modules.StatusCountdownProgress` | L129577 | Status/countdown progress. |
@@ -166,6 +167,7 @@ Per-module toggles and module-specific settings. `I2_Modules.Language` is **Engl
 | `I2_Appearance.IndependentHover` | `false` | Unified I1↔I2 show/hide; I2 hover does not independently keep I1 open. |
 | `dock.thumbnailOffset` | `0` (range `-80..80` DIPs) | L188; consumed by `FlyoutFrame::UpdateFlyoutPosition` hook. |
 | `MediaAutoExpand` | **removed**, hardcoded `true` | No YAML key; media always expands I2 pill. |
+| `I2_Modules.MediaPopupMinDurationSec` | `60` (range `0..3600` s) | L490, L129569; suppresses track-change popup for clips shorter than threshold (same-track resume also suppressed). |
 | `I2_Modules.Language` | English-only | 13 hardcoded language tables stripped; no locale YAML. |
 | `animationsIsland` vs `animations.speed` | Separate keys | `animationsIsland` is I1 legacy; `animations.speed` is Windhawk-side; do not conflate. |
 

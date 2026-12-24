@@ -487,6 +487,9 @@ Please support and credit the original authors when sharing or building upon thi
   - MediaPillClock: false
     $name: Show clock in the collapsed media pill
     $description: While media is playing, the collapsed pill also shows the current time on the left, separated from the album cover by a thin divider. Hovering still opens the normal player. Uses the same 12h/24h and seconds options as the clock below. Off by default.
+  - MediaPopupMinDurationSec: 60
+    $name: Track-change popup minimum duration (seconds)
+    $description: Only trigger the track-change popup when media duration is at least this many seconds (0 to disable). Ignores short clips, Shorts, Reels, and ads; livestreams with unknown duration still trigger.
   - Volume: true
     $name: Volume slider flyout
     $description: Shows a volume slider banner on the island when adjusting system volume. Disable if you prefer the default Windows volume flyout.
@@ -127245,6 +127248,7 @@ struct Settings {
     float animationSpeed = 1.0f;
     bool media = true;
     bool mediaAutoExpand = true;
+    int mediaPopupMinDurationSec = 60;
     bool clipboard = true;
     bool statusCountdownProgress = false;
     bool battery = true;
@@ -129562,6 +129566,7 @@ void LoadSettings() {
 
     next.media = Wh_GetIntSetting(L"I2_Modules.Media") != 0;
     next.mediaAutoExpand = true;
+    next.mediaPopupMinDurationSec = ClampInt(Wh_GetIntSetting(L"I2_Modules.MediaPopupMinDurationSec"), 0, 3600);
     next.volume = Wh_GetIntSetting(L"I2_Modules.Volume") != 0;
     if (!next.volume) {
         std::lock_guard lock(g_stateMutex);
@@ -132175,6 +132180,8 @@ DWORD WINAPI MediaThreadProc(void*) {
     double transitionHoldStart = 0.0;
     std::vector<uint8_t> lastThumbnail;
     std::vector<uint8_t> prevTrackThumbnail;
+    std::wstring lastNotifiedTitle;
+    std::wstring lastNotifiedArtist;
     UINT sharedThumbSerial = 0;
     uint64_t lastPublishedArtGen = 0;
     std::shared_ptr<const std::vector<BYTE>> sharedThumbBuf;
@@ -132187,6 +132194,8 @@ DWORD WINAPI MediaThreadProc(void*) {
             transitionHoldStart = 0.0;
             artLoadingUntil = 0.0;
             prevTrackThumbnail.clear();
+            lastNotifiedTitle.clear();
+            lastNotifiedArtist.clear();
             sharedThumbBuf.reset();
             HANDLE waits[2] = {g_stopEvent, g_mediaRefreshEvent};
             DWORD waitCount = g_mediaRefreshEvent ? 2 : 1;
@@ -132436,8 +132445,7 @@ DWORD WINAPI MediaThreadProc(void*) {
                     const bool trackChanged = sourceChanged || next.title != prevTitle ||
                         next.artist != prevArtist || next.albumTitle != prevAlbum;
                     const double now = NowSeconds();
-                    next.titleChangedAt = ((trackChanged || !prevPlaying) && next.playing && !next.title.empty())
-                        ? now : prevTitleChangedAt;
+                    next.titleChangedAt = prevTitleChangedAt;
                     if (trackChanged) {
                         if (!lastThumbnail.empty()) {
                             prevTrackThumbnail = lastThumbnail;
@@ -132510,6 +132518,8 @@ DWORD WINAPI MediaThreadProc(void*) {
         }
 
         bool trackJustChanged = false;
+        const int minDurSec = CurrentSettings()->mediaPopupMinDurationSec;
+        const int64_t minDurTicks = static_cast<int64_t>(minDurSec) * 10000000LL;
         {
             std::lock_guard lock(g_stateMutex);
 
@@ -132523,8 +132533,14 @@ DWORD WINAPI MediaThreadProc(void*) {
                 next.titleChangedAt = g_state.media.titleChangedAt;
             }
 
+            const bool trackIdentityChanged =
+                next.title != g_state.media.title || next.artist != g_state.media.artist;
+            const bool notAlreadyNotified =
+                next.title != lastNotifiedTitle || next.artist != lastNotifiedArtist;
+            const bool durationAllowsPopup =
+                (minDurSec <= 0) || (next.endTicks <= 0) || (next.endTicks >= minDurTicks);
             const bool isDifferentTrack = !userSourceSwitch && (!next.title.empty() && next.playing) &&
-                (next.title != g_state.media.title || next.artist != g_state.media.artist || (!g_state.media.playing && next.playing));
+                trackIdentityChanged && notAlreadyNotified && durationAllowsPopup;
 
             if (isDifferentTrack) {
                 next.titleChangedAt = NowSeconds();
@@ -132594,6 +132610,13 @@ DWORD WINAPI MediaThreadProc(void*) {
                         sharedThumbBuf.reset();
                     }
                     MergedBridge::PublishSharedMedia(sm);
+                }
+                if (trackJustChanged) {
+                    lastNotifiedTitle = next.title;
+                    lastNotifiedArtist = next.artist;
+                } else if (!next.available) {
+                    lastNotifiedTitle.clear();
+                    lastNotifiedArtist.clear();
                 }
                 g_state.media = std::move(next);
             }

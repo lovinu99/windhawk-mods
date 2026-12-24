@@ -146,6 +146,10 @@ Both islands therefore share one animation speed & curve; I1's `ApplyAnimationCh
 A single **`MediaThreadProc` (L132152)** owns SMTC for both islands (I1's old `MediaThreadProc` removed):
 
 - **4 WinRT revokers** event-driven (playback state, track change, volume, property changes); sleeps `INFINITE` when idle, `5000ms` when playing — no 650ms polling.
+- **Track-change popup filter (`MediaThreadProc` L132520–L132620)**:
+  - **No trigger on same-track resume**: `isDifferentTrack` requires actual title/artist identity change (`!prevPlaying && next.playing` alone no longer triggers `titleChangedAt` or `TriggerNudge()`).
+  - **Repeat guard (`lastNotifiedTitle`/`lastNotifiedArtist`)**: returning to the same track after a filtered short clip/ad does not re-trigger the popup; resets when media closes (`!next.available`).
+  - **Minimum duration filter (`I2_Modules.MediaPopupMinDurationSec`, default `60`s, `0` to disable)**: suppresses popup when `endTicks > 0 && endTicks < minDurTicks` (ignores Shorts/Reels/ads); livestreams (`endTicks <= 0`) still trigger.
 - **Track-switch hysteresis**: `1.2s` / `0.40s` hysteresis guards against state flips on track switch; `0ms` for manual Play/Pause.
 - **`artLoading` state machine**: `200ms` poll, timeout `2.0s`; falls back after `2.0s` if same album or no cover.
 - **Zero-copy thumbnail**: `shared_ptr<const vector<BYTE>>` album art — no ~100 KB copy per frame; `sharedThumbSerial` only bumps on real art change (`artGeneration`).
