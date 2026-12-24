@@ -1,0 +1,8 @@
+*.bak
+*.o
+*.obj
+* - Copy.*
+.vscode/
+*.log
+Temp/
+__pycache__/
