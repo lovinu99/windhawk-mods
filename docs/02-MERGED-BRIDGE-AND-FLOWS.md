@@ -26,7 +26,8 @@ Complete `namespace MergedBridge` surface (`L808–L1495`):
 | `937` | func | `inline bool IsI2HoveredOrActive(HMONITOR monitor, POINT cursor)` | Bridge gap: true when cursor is over I2 pill / in the `[max(pillScreenRect.bottom, bottomWithPanels) - 4 .. i2.top + 4]` gap — keeps I1 open like an I1 panel. |
 | `981` | func | `inline void SetI2PrivacyWake(HANDLE ev)` | Registers I2 privacy wake event handle. |
 | `985` | func | `inline void PublishSharedPrivacy(bool active, const std::wstring& micApp, const std::wstring& camApp)` | Event-driven privacy snapshot (mic/cam app names) pushed to I2; no polling. |
-| `1002` | func | `inline bool TryReadSharedPrivacy(bool* micActive, ...)` | O(1) read of shared privacy state by I2. |
+| `1005` | func | `inline bool TryReadSharedPrivacy(bool* micActive, ...)` | O(1) read of shared privacy state by I2. |
+| `1022` | func | `inline bool IsSharedPrivacyActive()` | Fast check so I2 `RenderThreadProc` skips 3s fallback polling when I1's event-driven `PrivacyThreadProc` is already pushing updates via `g_privacyWake`. |
 | `1026` | func | `inline void PublishSharedUsage(int cpu, int ram, int gpu, ULONGLONG tick)` | Hardware telemetry (CPU/RAM/GPU + tick) published by I1's `UsageThreadProc` for I2 reuse. |
 | `1035` | func | `inline bool TryReadSharedUsage(int* cpu, int* ram, int* gpu)` | I2 reads cached telemetry; freshness checked against `g_sharedUsageTick` and `GetTickCount64()`. |
 | `1055` | func | `inline bool GetPowerStatusCached(SYSTEM_POWER_STATUS* out)` | 1s TTL cached `GetSystemPowerStatus` shared by both islands (Battery Saver / percent checks). |
@@ -217,7 +218,7 @@ Single instance guaranteed by the window-class lookup + debounce.
 | **Unified KB+Mouse Hook** | `SetI1KeyboardHookActive` (L1474) / `IsI1KeyboardHookActive` (L1479) | `MouseThreadProc` merged into `KeyboardThreadProc` (L144186, −1 thread / −1 MB stack). I2 skips `WH_KEYBOARD_LL` when I1's `ShortcutThreadProc` (L101422) owns it. |
 | **Shared Clipboard** | `ClipboardLockGuard` (L1230) / `g_sharedClipboardReadLock` | Reuses Mod 1's `g_clipboardReadLock`; I2 `DashboardWorker` prunes/captures under the same lock — no `OpenClipboard()` contention. |
 | **Shared Usage** | `PublishSharedUsage` (L1026) / `TryReadSharedUsage` (L1035) | I1 `UsageThreadProc` (L44170) publishes CPU/RAM/GPU + tick; I2 reads fresh (<3.5s) data, no duplicate PDH/GPU Engine queries. |
-| **Shared Privacy** | `PublishSharedPrivacy` (L985) / `TryReadSharedPrivacy` (L1002) | I1 `PrivacyThreadProc` (L54251) event-driven (WASAPI + MF sensor + registry) pushes mic/cam app names; I2 O(1) read, no 2s polling. |
+| **Shared Privacy** | `PublishSharedPrivacy` (L988) / `TryReadSharedPrivacy` (L1005) / `IsSharedPrivacyActive` (L1022) | I1 `PrivacyThreadProc` (L54251) event-driven (WASAPI + MF sensor + registry) pushes mic/cam app names; I2 O(1) read and gates `g_privacyWake` on `privacyDots` + `IsSharedPrivacyActive()` (15s safety / 3s fallback). |
 | **Shared Power** | `GetPowerStatusCached` (L1055) | 1s TTL `GetSystemPowerStatus` cache shared by both islands (battery % / Battery Saver). |
 | **Foreground Cache** | `QueryForegroundCached` (L1360) | 150ms TTL foreground/fullscreen/process-path cache for `ShouldSuppressForForeground`. |
 

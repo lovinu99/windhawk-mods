@@ -86,13 +86,13 @@ flowchart LR
 | I1 AI Usage | `AiUsageThreadProc` (`L58777`) | Plain thread | — | AI usage telemetry |
 | I1 Brightness | `BrightnessThreadProc` (`L38525`) | Plain thread | Slider drag events | Brightness worker |
 | I1 Shortcuts | `ShortcutThreadProc` (`L101422`) | Message loop | `WH_KEYBOARD_LL` | Sets `SetI1KeyboardHookActive(true)` so I2 won't double-hook |
-| I2 UI | `DynamicIsland2::RenderThreadProc` (`L146917`) | STA (`COINIT_APARTMENTTHREADED`) + `OleInitialize` | Message loop | Owns HWND I2, `DwmBackdrop`, STA `g_volumeEnumerator` |
-| Unified SMTC Media | `DynamicIsland2::MediaThreadProc` (`L132152`) | MTA (`winrt::init_apartment`) | 4 WinRT revokers; sleeps `5000ms` playing / `INFINITE` idle | Single SMTC thread for I1+I2 |
-| I2 Audio Loopback | `DynamicIsland2::AudioThreadProc` (`L133933`) | MTA | `g_audioCaptureNeeded` gate | Uses `GetSharedAudioEnumeratorMTA()` |
-| I2 DashboardWorker | `DynamicIsland2::DashboardWorker` (`L145814`) | MTA | — | Clipboard prune/capture + privacy fallback |
-| I2 Notification | `DynamicIsland2::NotificationThreadProc` (`L132761`) | MTA (`winrt::init_apartment`) | 0ms WNF wake from I1 + `10000ms` fallback | Toast WNF |
-| I2 Bluetooth | `DynamicIsland2::BluetoothThreadProc` (`L133515`) | MTA | — | 2s/5s polling |
-| I2 Traffic | `DynamicIsland2::TrafficThreadProc` (`L148422`) | MTA | — | UIA `ReadTaskbar` gated when idle; proxy release after 60 ticks |
+| I2 UI | `DynamicIsland2::RenderThreadProc` (`L147182`) | STA (`COINIT_APARTMENTTHREADED`) + `OleInitialize` | Message loop (`80/150ms` settled; `INFINITE` parked + `TrimForIdle` at 15s) | Owns HWND I2, `DwmBackdrop`, STA `g_volumeEnumerator`; gates media/HW Monitor/Transfers/Privacy/Brightness polls |
+| Unified SMTC Media | `DynamicIsland2::MediaThreadProc` (`L132215`) | MTA (`winrt::init_apartment`) | 4 WinRT revokers; sleeps `5000ms` playing / `INFINITE` idle | Single SMTC thread for I1+I2 |
+| I2 Audio Loopback | `DynamicIsland2::AudioThreadProc` (`L134085`) | MTA | `g_audioCaptureNeeded` + `g_audioWakeEvent` (`INFINITE` when idle) | Uses `GetSharedAudioEnumeratorMTA()`; gated on active Media tab when expanded |
+| I2 DashboardWorker | `DynamicIsland2::DashboardWorker` (`L145963`) | MTA | `{g_stopEvent, g_historyWake, g_privacyWake}` (midnight clamp `300s` if `clipboardTab`, else `INFINITE`) | Clipboard prune/capture + privacy fallback |
+| I2 Notification | `DynamicIsland2::NotificationThreadProc` (`L132845`) | MTA (`winrt::init_apartment`) | 0ms WNF/WinRT wake + `60s` subscribed fallback (`INFINITE` on `g_notifWakeEvent` when off) | Toast WNF; 30s→300s backoff on Denied |
+| I2 Bluetooth | `DynamicIsland2::BluetoothThreadProc` (`L133628`) | MTA | Gated WinRT `DeviceWatcher`s + `g_btWakeEvent` (`INFINITE` when off or battery poll disabled; exact due-time sleep) | Battery cache capped at 32; `watchersActive` callback guard |
+| I2 Traffic | `DynamicIsland2::TrafficThreadProc` (`L148695`) | MTA (delayed until `transfers` enabled) | `g_trafficWakeEvent` (`INFINITE` when off; `1s/3s/5s` adaptive) | NIC-first `GetIfTable2` gate; releases `procs_` after 15 idle ticks & UIA after 20 ticks; lazy `BackgroundJobs` with 60s WMI reset |
 | I2 Unified Input | `DynamicIsland2::KeyboardThreadProc` (`L144186`) | Message loop | `WH_MOUSE_LL` / `WH_KEYBOARD_LL` | `MouseThreadProc` merged into this thread (−1 thread) |
 
 ---

@@ -1,6 +1,6 @@
 # 05. Explorer Dock & Performance — Mac Island & Dock (I1) + Dynamic Island (I2)
 
-**Source of truth:** `mod.wh.cpp` (148,969 lines). Symbol anchors from `E1_MOD1_MAP.md` (Mod 1/explorer symbols), `E2_MOD2_MAP.md` (I2 / `DynamicIsland2`), and `MERGED_MOD_ARCHITECTURE.md` (§1, §2.1, §6).
+**Source of truth:** `mod.wh.cpp` (149,270 lines). Symbol anchors from `E1_MOD1_MAP.md` (Mod 1/explorer symbols), `E2_MOD2_MAP.md` (I2 / `DynamicIsland2`), and `MERGED_MOD_ARCHITECTURE.md` (§1, §2.1, §6).
 
 ---
 
@@ -107,7 +107,17 @@ Throttle: **`200ms` / `500ms`** (watch cadence vs. placement cadence). Includes 
 | `mediaAnimating` / `g_audioCaptureNeeded` gating | `MediaThreadProc` (L132152), `AudioThreadProc` (L133933) | Visibility + playing gating keeps collapsed media at 60 FPS; audio loopback capture only when needed. |
 | Dirty-rect anchor updates | `Island::Render` (L105705) | Anchor rect updates limited to dirty rect; no full repaint when anchor unchanged. |
 | `EnsureTopmost` 5s rate-limit | `EnsureTopmost` (L130894) | Topmost enforcement rate-limited to once per 5s to stop z-order thrash. |
-| `BluetoothThreadProc` adaptive sleep | `BluetoothThreadProc` (L133515) | 2s / 5s adaptive sleep instead of fixed polling. |
+| `BluetoothThreadProc` adaptive sleep | `BluetoothThreadProc` (L133640) | Gated WinRT `DeviceWatcher`s behind BT settings + event-driven `g_btWakeEvent` (`INFINITE` when off or battery poll disabled; exact due-time sleep otherwise). |
+
+### Tier 5 — Idle CPU, Handle & Memory Spike Hardening
+
+| Fix | Symbol / anchor | Effect |
+|---|---|---|
+| `TrafficCollect` NIC-first idle gate + handle release | `Collector::Tick` (`L124815`), `BackgroundJobs` (`L124547`, `L124715`) | Runs 1 `GetIfTable2` + non-blocking `DirWatch` + `FindWindowW(OperationStatusWindow)` first; skips `RefreshProcesses`/`SampleProcesses`, WinRT `StoreTick` (`AppInstallManager`), WinRT `CheckMetered` (`NetworkInformation`), `SteamTick`, `TorrentTick`, `ReadTitles`, `ExplorerTick` when idle; clears `procs_`/`denied_` after 15 idle ticks (**−200–350 `OpenProcess` kernel handles**); lazy-starts `BackgroundJobs` on first Windows background traffic + releases WMI `svc` & calls `CoFreeUnusedLibraries()` after 60s idle; `taskbar_.Reset()` at 20 idle ticks + `CoFreeUnusedLibraries()`; caps `steamCovers_` (64) & `adapters_` (64). |
+| Zero-wake event-driven idle parking (4 threads) | `g_audioWakeEvent` / `g_trafficWakeEvent` / `g_notifWakeEvent` / `g_btWakeEvent` (`L127878`), `StartThreads`/`StopThreads` (`L148768–L148845`) | `AudioThreadProc` parks `INFINITE` when `!g_audioCaptureNeeded`; `TrafficThreadProc` delays `winrt::init_apartment` & parks `INFINITE` when `!settings.transfers` (1s active / 3s idle / 5s parked); `NotificationThreadProc` parks `INFINITE` & clears caches when `!g_bannersEnabled`, replaces 500ms slice loop with 60s subscribed fallback (0ms WNF/WinRT wake), backs off 30s→300s on `Denied`; `BluetoothThreadProc` gates Classic+BLE `DeviceWatcher`s on BT settings, guards callbacks via `watchersActive`, caps `g_bluetoothBatteryCache` (32), checks `g_stopEvent` + `g_bluetoothConnectGeneration` in retry thread. |
+| Non-media tab & empty Transfers CPU gate | `RenderThreadProc` (`L147830`, `L148105`, `L148161`) | `primaryMediaViewVisible` gates `mediaWaveformVisible` & `mediaAnimating` on active Media tab (or `g_tabAnimating`) when expanded, preventing 60 FPS CPU software D2D + 16ms WASAPI loopback on Clock/FileTray/HW Monitor/Bluetooth/Clipboard/Transfers tabs; empty Transfers card renders at 0 FPS instead of 15 FPS. |
+| `RenderThreadProc` & `UpdateSystemSnapshot` poll reduction | `UpdateSystemSnapshot` (`L134724`), `RenderThreadProc` (`L147447`, `L147741`, `L147988`, `L148419`), `DashboardWorker` (`L145979`) | Removes dead `foregroundTitle` (`OpenProcess` + `QueryFullProcessImageNameW` every 1s) and skips `UpdateSystemSnapshot` entirely when `!hwMonitorVisible` (closing PDH GPU/Net immediately); caches `GetDiskFreeSpaceExW` 10s; gates privacy wake via `privacyDots` + `MergedBridge::IsSharedPrivacyActive()` (15s safety / 3s fallback); relaxes steady brightness poll 4 Hz → 1 Hz (4 Hz only while flyout active); throttles missing audio/mic endpoint retry 1s → 30s; dirty-checks `SetI2Interaction` and reuses `frameAnchorMon`; relaxes settled idle wait 50/100ms → 80/150ms; raises `DashboardWorker` midnight clamp 15s → 300s. |
+| Idle memory reclaim & hot-path D2D/DWrite pooling | `Renderer::TrimForIdle` (`L136838`), `DrawTimeDashboard` (`L139788`), `DrawIslandShape` (`L138081`) | After 15s parked/hidden, frees backing DIB + transient D2D pools + `transferBitmaps_` + `DwmBackdrop::DestroyAll()`; pools 11 hot-path `CreateSolidColorBrush` sites (`DrawStyledProgress`, `DrawSpectrum*`, `DrawHardwareMonitorDashboard`, `DrawPrivacyDots`, `DrawClipboard`, `DrawCountdownProgress`, `DrawBluetoothDashboard`, `DrawFileTray`, `DrawMedia` divider); caches 3-slot `IDWriteTextLayout` in `DrawTimeDashboard` (0 allocs/frame when unchanged, cleared in `EnsureTextFormats`/`ReleaseCachedResources`); routes `DrawIslandShape` notch stroke through `GetShapeGeometry`; removes dead `IslandDndCallback`. |
 
 ### Resulting runtime characteristics
 
@@ -131,13 +141,13 @@ Before touching any of the following, confirm the invariant still holds:
 6. **Timer ID**: `0x4949` (`kClipHistoryTimerId`) stays reserved.
 7. **Storage paths**: I2 stays under `i2_filetray\<SID>\items.dat`, `i2_Clipboard\history.bin`, `i2_transfers.dat`; do not write I2 files to the I1 mod-storage root.
 8. **SharedTheme keys**: `sharedThemeId`, `sharedThemeMigrated`, `sharedThemeSync`, `sharedCustomBg/Fg/Sec/Icon/Border`, `sharedCustomBgAlpha` — migration is one-shot (`sharedThemeMigrated`); do not republish on every settings change (`s_lastConfiguredPreset` / `s_presetInitialized` guards).
-9. **Brush/gradient pooling**: `AcquireBrush` / `sheenGrad_` must stay cached; no per-frame `CreateSolidColorBrush` / gradient creation in `Renderer::Render` (L105705 / L136437).
+9. **Brush/gradient pooling & idle trim**: `AcquireBrush` / `raisedStrongBrush_` / `sheenGrad_` / `timeDashCache_` must stay cached (no per-frame `CreateSolidColorBrush` / `CreateNotchGeometry` / `CreateTextLayout` in hot draw paths); keep `Renderer::TrimForIdle()` + `DwmBackdrop::DestroyAll()` after 15s parked.
 10. **Thumbnail zero-copy**: Keep `shared_ptr` thumbnail sharing; do not reintroduce ~100 KB per-frame cover-art copies.
 11. **Anchor dirty-check**: `PublishAllI1Anchors()` (L119814) only fires when the 11 anchor fields changed (`g_anchorGen++`); do not call it unconditionally every frame.
-12. **UIA gating**: `TrafficCollect`/`Collector::Tick` must keep idle `ReadTaskbar` gating + 60-tick `taskbar_.Reset()` + adaptive 1s/2s/4s sleep.
-13. **Media/audio gating**: `mediaAnimating` / `g_audioCaptureNeeded` must keep visibility+playing gating so collapsed media holds 60 FPS.
+12. **TrafficCollect idle gating**: Keep the NIC-first `GetIfTable2` gate, 15-tick idle `procs_.clear()` (releasing `OpenProcess` handles), 20-tick `taskbar_.Reset()` + `CoFreeUnusedLibraries()`, lazy `BackgroundJobs` + 60s WMI reset, gated `StoreTick`/`CheckMetered`, and adaptive 1s/3s/5s sleep (`INFINITE` when disabled).
+13. **Media/audio gating**: `mediaAnimating` / `g_audioCaptureNeeded` must keep visibility + active-Media-tab (when expanded) + playing gating so collapsed media holds 60 FPS while non-media tabs incur 0 FPS / 0 WASAPI loopback, and `AudioThreadProc` parks `INFINITE` on `g_audioWakeEvent`.
 14. **`EnsureTopmost` rate-limit**: Keep the 5s rate-limit; do not call every frame.
-15. **`BluetoothThreadProc` sleep**: Keep 2s / 5s adaptive sleep.
+15. **`BluetoothThreadProc` & `NotificationThreadProc` idle wait**: Keep WinRT `DeviceWatcher`s gated behind BT settings, `watchersActive` callback guard, and `INFINITE` event-driven waits (`g_btWakeEvent` / `g_notifWakeEvent`) when disabled or idle.
 16. **`dock.thumbnailOffset` range**: Keep validation within `-80..80` DIPs; default `0`.
 17. **`MediaAutoExpand`**: remains removed/hardcoded `true`; do not resurrect a YAML key.
 18. **`I2_Modules.Language`**: English-only; do not re-add multilingual tables.

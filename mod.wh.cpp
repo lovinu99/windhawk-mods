@@ -1019,6 +1019,13 @@ inline bool TryReadSharedPrivacy(bool* micActive,
     return true;
 }
 
+inline bool IsSharedPrivacyActive() {
+    AcquireSRWLockShared(&g_privacyLock);
+    const bool active = g_sharedPrivacyActive;
+    ReleaseSRWLockShared(&g_privacyLock);
+    return active;
+}
+
 // ---- Shared Hardware Telemetry Snapshot (from Mod 1 UsageThreadProc) ----
 inline SRWLOCK g_usageLock = SRWLOCK_INIT;
 inline int g_sharedCpu = -1;
@@ -96757,15 +96764,6 @@ void UseWifiProfile(NetworkInfo* info) {
     ReleaseSRWLockShared(&g_wifiProfileLock);
 }
 
-// "Do not disturb" switched (on any thread).
-LONG NTAPI IslandDndCallback(ULONGLONG, ULONG, void*, void*, const void*,
-                             ULONG) {
-    if (HWND island = g_islandWnd) {
-        PostMessage(island, WM_APP_STATUS, kStatusDoNotDisturb, 0);
-    }
-    return 0;
-}
-
 void Island::StartStatusWatch() {
     // A notch without the bell: told by the one with it (see WM_APP_STATUS).
     if (m_notchBase) {
@@ -124240,6 +124238,7 @@ struct Options {
     std::vector<std::wstring> muted;        // exe names (lower case) to ignore
     std::wstring storageFile;               // where today's totals and the last 30 days are kept ("" = not kept)
     bool keepHistory = true;                // finished downloads are saved there too (else kept in memory only)
+    bool tabVisible = false;                // true while the Transfers card is on screen
 };
 
 // The time now in seconds since 1601-01-01 UTC (the history's clock; Now() stops while the PC sleeps).
@@ -124546,6 +124545,7 @@ public:
         uint64_t seq = 0;
     };
     void Start() {
+        if (shared_) return;
         shared_ = std::make_shared<Shared>();
         std::shared_ptr<Shared> s = shared_;
         thread_ = std::thread([s]() { Worker(s); });
@@ -124573,6 +124573,7 @@ public:
     }
     ~BackgroundJobs() { Stop(); }
     void Request() {
+        if (!shared_) Start();
         if (!shared_) return;
         std::lock_guard lock(shared_->m);
         if (shared_->busy || shared_->want) return;
@@ -124714,7 +124715,17 @@ private:
             for (;;) {
                 {
                     std::unique_lock lock(s->m);
-                    s->cv.wait(lock, [&] { return s->stop || s->want; });
+                    if (svc) {
+                        const bool woke = s->cv.wait_for(lock, std::chrono::seconds(60), [&] { return s->stop || s->want; });
+                        if (!woke && !s->stop && !s->want) {
+                            lock.unlock();
+                            svc.Reset();
+                            CoFreeUnusedLibraries();
+                            continue;
+                        }
+                    } else {
+                        s->cv.wait(lock, [&] { return s->stop || s->want; });
+                    }
                     if (s->stop) break;
                     s->want = false;
                     s->busy = true;
@@ -124757,7 +124768,7 @@ public:
         ULONG bytes = 0;
         if (query_ && (query_(GetCurrentProcess(), kProcessNetworkIoCounters, &probe, sizeof(probe), &bytes) < 0 ||
                        bytes < sizeof(probe))) query_ = nullptr;
-        jobs_.Start();
+        // BackgroundJobs starts lazily on first Windows background traffic; avoid an idle MTA thread + WMI heap.
         StartWatches();
         ScanDownloadsFolder();
         lastTick_ = Now();
@@ -124770,6 +124781,8 @@ public:
         jobs_.Stop();
         taskbar_.Reset();
         procs_.clear();
+        denied_.clear();
+        idleProcTicks_ = 0;
     }
 
     const Snapshot& Get() const { return snap_; }
@@ -124796,31 +124809,70 @@ public:
             LoadStore();
         }
         RollDay();
-        const bool transferBusy = AnyActive() || !partials_.empty();
-        const uint32_t procEvery = transferBusy ? 3u : 10u;
-        if (tickNo_ % procEvery == 1) RefreshProcesses(t);
-        SampleProcesses(t, opt);
+        // Cheap NIC-first gate: 1 GetIfTable2 syscall + non-blocking DirWatch poll before touching 200+ process handles or WinRT.
         SampleAdapters(t);
         PollWatches(t);
+        const double nicRate = adapterMeterIn_.Rate() + adapterMeterOut_.Rate();
+        const bool nicActive = nicRate >= std::min(opt.threshold * 0.5, 32.0 * 1024.0);
+        const bool hasExplorerOp = FindWindowW(L"OperationStatusWindow", nullptr) != nullptr;
+        const bool hasActiveState = AnyActive() || !partials_.empty() || !tracks_.empty() || !storeNames_.empty() || hasExplorerOp;
+        const bool needDeepScan = hasActiveState || nicActive || opt.tabVisible;
+
+        if (needDeepScan) {
+            idleProcTicks_ = 0;
+            const uint32_t procEvery = (AnyActive() || !partials_.empty()) ? 3u : 10u;
+            if (procs_.empty() || tickNo_ % procEvery == 1) RefreshProcesses(t);
+            SampleProcesses(t, opt);
+        } else if (!procs_.empty() && ++idleProcTicks_ >= 15) {
+            // Release ~200-350 persistent OpenProcess kernel handles once network/transfers have been idle.
+            procs_.clear();
+            denied_.clear();
+            for (auto& [k, a] : apps_) {
+                a.pids = 0;
+                a.down = a.up = a.write = 0.0;
+                a.downMeter.Reset();
+                a.upMeter.Reset();
+                a.writeMeter.Reset();
+            }
+        }
+
+        const bool transferBusy = AnyActive() || !partials_.empty() || hasExplorerOp;
         if (transferBusy) {
             idleTaskbarTicks_ = 0;
             ReadTaskbar(t);
-        } else if (++idleTaskbarTicks_ == 60) {
-            // Release cross-process UIA COM proxies into explorer.exe once transfers are idle.
+        } else if (++idleTaskbarTicks_ == 20) {
+            // Release cross-process UIA COM proxies into explorer.exe promptly once transfers are idle.
             taskbar_.Reset();
+            CoFreeUnusedLibraries();
         }
-        if (tickNo_ % 15 == 1) CheckMetered();
+        if (needDeepScan && (!meteredChecked_ || tickNo_ % 15 == 1)) {
+            CheckMetered();
+            meteredChecked_ = true;
+        }
         if (tickNo_ % 300 == 0) StartWatches();   // follow a relocated Downloads folder
-        ReadTitles();
-        UpdatePartials(t);
+        if (hasActiveState || transferBusy) {
+            ReadTitles();
+        }
+        if (!partials_.empty()) {
+            UpdatePartials(t);
+        }
         adapterItems_.clear();
         adapterOwners_.clear();
-        SteamTick(t);
-        TorrentTick(t);
-        StoreTick(t);
-        ExplorerTick(t);
+        if (needDeepScan) {
+            SteamTick(t);
+            TorrentTick(t);
+        }
+        if (nicActive || !storeNames_.empty() || !storeCache_.empty() || opt.tabVisible) {
+            StoreTick(t);
+        }
+        if (hasActiveState || hasExplorerOp) {
+            ExplorerTick(t);
+        }
         Build(t, dt, opt);
-        if (t - storeSavedAt_ >= 60.0) SaveStore();
+        if (t - storeSavedAt_ >= 60.0 && (needDeepScan || !storeSavedOnce_)) {
+            SaveStore();
+            storeSavedOnce_ = true;
+        }
     }
 
 private:
@@ -125260,6 +125312,7 @@ private:
             if (std::find(macs.begin(), macs.end(), mac) != macs.end()) continue;   // the same card seen twice (Hyper-V switch)
             macs.push_back(mac);
             const uint64_t luid = r.InterfaceLuid.Value;
+            if (adapters_.size() >= 64 && !adapters_.count(luid)) continue;
             auto& prev = adapters_[luid];
             if (prev.primed && r.InOctets >= prev.in && r.OutOctets >= prev.out) {
                 adapterIn_ += r.InOctets - prev.in;
@@ -126007,7 +126060,7 @@ private:
                 }
             }
         }
-        if (steamCovers_.size() > 256) steamCovers_.clear();
+        if (steamCovers_.size() >= 64) steamCovers_.erase(steamCovers_.begin());
         steamCovers_[appId] = pick;
         return pick;
     }
@@ -126754,6 +126807,7 @@ private:
     TransferCore::RateMeter adapterMeterIn_, adapterMeterOut_;
     TaskbarReader taskbar_;
     uint32_t idleTaskbarTicks_ = 0;
+    uint32_t idleProcTicks_ = 0;
     BackgroundJobs jobs_;
     double jobsAskedAt_ = -1e9;
     std::wstring downloadsDir_;
@@ -126777,8 +126831,9 @@ private:
     std::wstring storeFile_;
     std::string lastStoreText_;
     bool storeLoaded_ = false;
+    bool storeSavedOnce_ = false;
     double storeSavedAt_ = 0;
-    bool supported_ = false, metered_ = false;
+    bool supported_ = false, metered_ = false, meteredChecked_ = false;
 };
 
 }  // namespace TrafficCollect
@@ -127820,6 +127875,10 @@ std::atomic<int> g_switchDir{1};
 std::atomic<unsigned> g_switchSeq{0};
 std::atomic<double> g_userSourceSwitchAt{-100.0};  // NowSeconds() of the last user switch
 HANDLE g_mediaRefreshEvent = nullptr;              // wakes MediaThreadProc
+HANDLE g_audioWakeEvent = nullptr;                 // wakes AudioThreadProc when capture starts
+HANDLE g_trafficWakeEvent = nullptr;               // wakes TrafficThreadProc on settings/tab changes
+HANDLE g_notifWakeEvent = nullptr;                 // wakes NotificationThreadProc on settings changes
+HANDLE g_btWakeEvent = nullptr;                    // wakes BluetoothThreadProc on settings/tab/connect changes
 std::atomic<int> g_hoveredSourceSlot{-1};
 std::atomic<int> g_pressedSourceSlot{-1};
 std::atomic<int> g_hoveredFileTrayRow = -1;  // row index under the cursor on the File Tray card
@@ -130094,6 +130153,9 @@ void LoadSettings() {
     }
     if (clipTabOff) ClipHistoryClear();  // turning the Clipboard tab off deletes what it kept
     if (g_mediaRefreshEvent) SetEvent(g_mediaRefreshEvent);
+    if (g_notifWakeEvent) SetEvent(g_notifWakeEvent);
+    if (g_btWakeEvent) SetEvent(g_btWakeEvent);
+    if (g_trafficWakeEvent) SetEvent(g_trafficWakeEvent);
     g_layoutDirty = true;
     // Installs or removes WH_KEYBOARD_LL to match. The keyboard thread would pick
     // this up on its next backstop tick anyway; this just makes it immediate.
@@ -132794,11 +132856,18 @@ DWORD WINAPI NotificationThreadProc(void*) {
     std::set<ToastKey> seenIds;
     auto baseline = winrt::clock::now();
     bool accessLogged = false;
+    DWORD deniedBackoffMs = 30000;
     std::unordered_map<std::wstring, PixelsRef> iconCache;
 
     while (WaitForSingleObject(g_stopEvent, 0) == WAIT_TIMEOUT) {
         if (!g_bannersEnabled.load()) {
-            WaitForSingleObject(g_stopEvent, 250);
+            iconCache.clear();
+            seenIds.clear();
+            deniedBackoffMs = 30000;
+            HANDLE waitHandles[2] = {g_stopEvent, g_notifWakeEvent};
+            const DWORD count = g_notifWakeEvent ? 2u : 1u;
+            const DWORD res = WaitForMultipleObjects(count, waitHandles, FALSE, INFINITE);
+            if (res == WAIT_OBJECT_0 || res == WAIT_FAILED) break;
             baseline = winrt::clock::now();
             continue;
         }
@@ -132820,9 +132889,18 @@ DWORD WINAPI NotificationThreadProc(void*) {
                     }
                     accessLogged = true;
                 }
-                WaitForSingleObject(g_stopEvent, 30000);
+                HANDLE waitHandles[2] = {g_stopEvent, g_notifWakeEvent};
+                const DWORD count = g_notifWakeEvent ? 2u : 1u;
+                const DWORD res = WaitForMultipleObjects(count, waitHandles, FALSE, deniedBackoffMs);
+                if (res == WAIT_OBJECT_0 || res == WAIT_FAILED) break;
+                if (res == WAIT_OBJECT_0 + 1) {
+                    deniedBackoffMs = 30000;
+                } else {
+                    deniedBackoffMs = std::min<DWORD>(deniedBackoffMs * 2u, 300000u);
+                }
                 continue;
             }
+            deniedBackoffMs = 30000;
 
             if (accessLogged) {
                 Wh_Log(L"WinRT UserNotificationListener successfully connected.");
@@ -132845,18 +132923,25 @@ DWORD WINAPI NotificationThreadProc(void*) {
             }
             bool followUp = false;
             auto waitForChange = [&] {
-                HANDLE events[] = {g_stopEvent, wake->get()};
+                HANDLE events[3] = {g_stopEvent, nullptr, nullptr};
+                DWORD count = 1;
+                DWORD wakeIdx = 0;
+                if (*wake) {
+                    wakeIdx = count;
+                    events[count++] = wake->get();
+                }
+                if (g_notifWakeEvent) {
+                    events[count++] = g_notifWakeEvent;
+                }
                 // Shell events sometimes precede the toast being committed to history.
-                DWORD remaining = followUp ? 200 : (subscribed ? 10000 : 10000);
+                // Both WinRT NotificationChanged and I1's WNF WakeI2ToastListener wake at 0ms,
+                // so the fallback reconciliation pass can sleep 60s without 500ms slice wakeups.
+                const DWORD timeoutMs = followUp ? 200u : (subscribed ? 60000u : 15000u);
                 followUp = false;
-                while (remaining && g_bannersEnabled.load()) {
-                    const DWORD slice = std::min<DWORD>(remaining, 500);
-                    const DWORD result = WaitForMultipleObjects(*wake ? 2 : 1, events, FALSE, slice);
-                    if (result != WAIT_TIMEOUT) {
-                        followUp = result == WAIT_OBJECT_0 + 1;
-                        break;
-                    }
-                    remaining -= slice;
+                if (!g_bannersEnabled.load()) return;
+                const DWORD result = WaitForMultipleObjects(count, events, FALSE, timeoutMs);
+                if (wakeIdx != 0 && result == WAIT_OBJECT_0 + wakeIdx) {
+                    followUp = true;
                 }
             };
             {
@@ -133309,7 +133394,11 @@ int TryReadBluetoothBatteryPercent(winrt::hstring const& deviceId, bool log = tr
         // Remember this reading so a later disconnect (when the device can
         // no longer be queried) can still show the last known level.
         std::lock_guard lock(g_bluetoothBatteryCacheMutex);
-        g_bluetoothBatteryCache[std::wstring(deviceId.c_str())] = result;
+        const std::wstring key(deviceId.c_str());
+        if (g_bluetoothBatteryCache.size() >= 32 && !g_bluetoothBatteryCache.count(key)) {
+            g_bluetoothBatteryCache.erase(g_bluetoothBatteryCache.begin());
+        }
+        g_bluetoothBatteryCache[key] = result;
     }
 
     return result;
@@ -133343,6 +133432,7 @@ void BtListAdd(const std::wstring& id, const std::wstring& name, BluetoothDevice
     }
     // Windows usually fills in the battery a moment after the connection.
     g_btNextPoll = std::min(g_btNextPoll.load(), NowSeconds() + 3.0);
+    if (g_btWakeEvent) SetEvent(g_btWakeEvent);
     PublishBluetoothList();
 }
 
@@ -133464,7 +133554,9 @@ void HandleBluetoothConnected(
         std::thread([deviceId, myGeneration]() {
             winrt::init_apartment(winrt::apartment_type::multi_threaded);
             for (int attempt = 0; attempt < 6; ++attempt) {
-                Sleep(1500);
+                if (!g_stopEvent || WaitForSingleObject(g_stopEvent, 1500) != WAIT_TIMEOUT) {
+                    break;
+                }
                 if (g_bluetoothConnectGeneration.load() != myGeneration) {
                     break;  // a newer connect/disconnect event superseded this one
                 }
@@ -133548,22 +133640,26 @@ DWORD WINAPI BluetoothThreadProc(void*) {
     std::unordered_map<std::wstring, BluetoothTrackedDevice> deviceCache;
     std::mutex cacheMutex;
     std::vector<DeviceWatcher> watchers;
+    std::shared_ptr<std::atomic<bool>> watchersActive;
 
     // Watching the "Connected" selector directly means a device APPEARING
     // in the watcher (Added) is a connect, and DISAPPEARING (Removed) is a
     // disconnect — no property polling or IsConnected lookups required.
-    auto startWatcher = [&](winrt::hstring const& selector, const wchar_t* label) {
+    auto startWatcher = [&](winrt::hstring const& selector, const wchar_t* label,
+                            std::shared_ptr<std::atomic<bool>> const& activeFlag) {
         try {
             DeviceWatcher watcher = DeviceInformation::CreateWatcher(selector);
             auto enumDone = std::make_shared<std::atomic<bool>>(false);
 
             watcher.EnumerationCompleted(
-                [enumDone](DeviceWatcher const&, winrt::Windows::Foundation::IInspectable const&) {
+                [enumDone, activeFlag](DeviceWatcher const&, winrt::Windows::Foundation::IInspectable const&) {
+                    if (!activeFlag->load(std::memory_order_acquire)) return;
                     *enumDone = true;
                 });
 
-            watcher.Added([&deviceCache, &cacheMutex, enumDone](
+            watcher.Added([&deviceCache, &cacheMutex, enumDone, activeFlag](
                               DeviceWatcher const&, DeviceInformation const& info) {
+                if (!activeFlag->load(std::memory_order_acquire)) return;
                 // Devices reported before EnumerationCompleted are the
                 // watcher's initial snapshot (already connected when the mod
                 // started) — cache them silently so a later disconnect still
@@ -133584,8 +133680,9 @@ DWORD WINAPI BluetoothThreadProc(void*) {
                 HandleBluetoothConnected(info, deviceCache, cacheMutex);
             });
 
-            watcher.Removed([&deviceCache, &cacheMutex](
+            watcher.Removed([&deviceCache, &cacheMutex, activeFlag](
                                 DeviceWatcher const&, DeviceInformationUpdate const& update) {
+                if (!activeFlag->load(std::memory_order_acquire)) return;
                 HandleBluetoothDisconnected(update.Id(), deviceCache, cacheMutex);
             });
 
@@ -133597,42 +133694,78 @@ DWORD WINAPI BluetoothThreadProc(void*) {
         }
     };
 
-    startWatcher(
-        BluetoothDevice::GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus::Connected),
-        L"classic");
-    startWatcher(
-        BluetoothLEDevice::GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus::Connected),
-        L"BLE");
+    auto stopWatchers = [&]() {
+        if (watchersActive) {
+            watchersActive->store(false, std::memory_order_release);
+            watchersActive.reset();
+        }
+        for (auto& watcher : watchers) {
+            try {
+                watcher.Stop();
+            } catch (...) {
+            }
+        }
+        watchers.clear();
+        {
+            std::lock_guard lock(cacheMutex);
+            deviceCache.clear();
+        }
+        {
+            std::lock_guard lock(g_btListMutex);
+            g_btList.clear();
+        }
+        PublishBluetoothList();
+    };
 
-    // DeviceWatcher does its work via WinRT callbacks on background threads;
-    // this thread keeps the watchers rooted until shutdown is signaled, and
-    // re-reads batteries for the Bluetooth tab: every 2 minutes, every 15 s while
-    // a new device hasn't reported one yet, and within 30 s while the tab is on
-    // screen. Nothing at all while the tab (or battery display) is turned off.
+    // Gate WinRT DeviceWatchers behind Bluetooth settings so turning off Bluetooth
+    // features avoids loading Windows.Devices.Enumeration / BLE GATT stack altogether,
+    // and sleep on g_btWakeEvent instead of waking every 2-5 seconds.
     double lastPoll = 0.0;
-    DWORD btWaitMs = 1000;
-    while (WaitForSingleObject(g_stopEvent, btWaitMs) == WAIT_TIMEOUT) {
+    while (WaitForSingleObject(g_stopEvent, 0) == WAIT_TIMEOUT) {
         const Settings settings = GetSettingsCopy();
-        if (!settings.bluetoothTab || !settings.bluetoothShowBattery) {
-            btWaitMs = 5000;
+        const bool wantBt = settings.bluetoothIndicator || settings.bluetoothTab || settings.bluetoothLowBattery;
+        HANDLE waitHandles[2] = {g_stopEvent, g_btWakeEvent};
+        const DWORD waitCount = g_btWakeEvent ? 2u : 1u;
+        if (!wantBt) {
+            if (!watchers.empty()) stopWatchers();
+            const DWORD res = WaitForMultipleObjects(waitCount, waitHandles, FALSE, INFINITE);
+            if (res == WAIT_OBJECT_0 || res == WAIT_FAILED) break;
             continue;
         }
-        btWaitMs = 2000;
+        if (watchers.empty()) {
+            watchersActive = std::make_shared<std::atomic<bool>>(true);
+            startWatcher(
+                BluetoothDevice::GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus::Connected),
+                L"classic", watchersActive);
+            startWatcher(
+                BluetoothLEDevice::GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus::Connected),
+                L"BLE", watchersActive);
+        }
+        if (!settings.bluetoothTab || !settings.bluetoothShowBattery) {
+            // DeviceWatchers are 100% callback-driven; no polling needed when battery tab is off.
+            const DWORD res = WaitForMultipleObjects(waitCount, waitHandles, FALSE, INFINITE);
+            if (res == WAIT_OBJECT_0 || res == WAIT_FAILED) break;
+            continue;
+        }
         const double now = NowSeconds();
         const bool tabOnScreen = now - g_btTabSeenAt.load(std::memory_order_relaxed) < 2.0;
-        if (now >= g_btNextPoll.load() || (tabOnScreen && now - lastPoll > 30.0)) {
+        const double nextDue = g_btNextPoll.load();
+        if (now >= nextDue || (tabOnScreen && now - lastPoll > 30.0)) {
             lastPoll = now;
             const bool retrySoon = PollBluetoothBatteries();
             g_btNextPoll = NowSeconds() + (retrySoon ? 15.0 : 120.0);
         }
+        const double afterNow = NowSeconds();
+        double waitSec = std::max(1.0, g_btNextPoll.load() - afterNow);
+        if (tabOnScreen) {
+            waitSec = std::min(waitSec, std::max(1.0, 30.0 - (afterNow - lastPoll)));
+        }
+        const DWORD btWaitMs = static_cast<DWORD>(std::clamp(waitSec * 1000.0, 1000.0, 60000.0));
+        const DWORD res = WaitForMultipleObjects(waitCount, waitHandles, FALSE, btWaitMs);
+        if (res == WAIT_OBJECT_0 || res == WAIT_FAILED) break;
     }
 
-    for (auto& watcher : watchers) {
-        try {
-            watcher.Stop();
-        } catch (...) {
-        }
-    }
+    stopWatchers();
 
     winrt::uninit_apartment();
     return 0;
@@ -133958,9 +134091,13 @@ DWORD WINAPI AudioThreadProc(void*) {
 
     while (WaitForSingleObject(g_stopEvent, 0) == WAIT_TIMEOUT) {
         // Don't touch the audio engine at all unless a playing waveform is
-        // actually going to be shown right now. Cheap poll, no capture open.
+        // actually going to be shown right now. Park at INFINITE on g_audioWakeEvent
+        // so idle media uses 0 wakeups and 0% CPU.
         if (!g_audioCaptureNeeded.load(std::memory_order_relaxed)) {
-            WaitForSingleObject(g_stopEvent, 250);
+            HANDLE waitHandles[2] = {g_stopEvent, g_audioWakeEvent};
+            const DWORD count = g_audioWakeEvent ? 2u : 1u;
+            const DWORD res = WaitForMultipleObjects(count, waitHandles, FALSE, INFINITE);
+            if (res == WAIT_OBJECT_0 || res == WAIT_FAILED) break;
             continue;
         }
 
@@ -134591,28 +134728,17 @@ void UpdateSystemSnapshot(bool includeGpuStats, bool includeNetStats) {
         }
         return std::wstring(L"C:\\");
     }();
-    ULARGE_INTEGER freeBytesAvailable = {};
-    ULARGE_INTEGER totalBytes = {};
-    ULARGE_INTEGER totalFreeBytes = {};
-    if (GetDiskFreeSpaceExW(kSystemRoot.c_str(), &freeBytesAvailable, &totalBytes, &totalFreeBytes) &&
-        totalBytes.QuadPart > 0) {
-        next.diskFreePercent = ClampInt(
-            static_cast<int>(totalFreeBytes.QuadPart * 100 / totalBytes.QuadPart), 0, 100);
-    }
-
-    HWND foreground = GetForegroundWindow();
-    if (foreground && foreground != g_hwnd) {
-        wchar_t title[96] = {};
-        GetWindowTextW(foreground, title, ARRAYSIZE(title));
-        if (!IsIgnorableForegroundWindow(foreground, title)) {
-            next.foregroundTitle = title;
-            if (next.foregroundTitle.size() > 42) {
-                next.foregroundTitle.resize(42);
-                next.foregroundTitle += L"...";
-            }
-
-        } else {
-            next.foregroundTitle.clear();
+    static ULONGLONG s_lastDiskTick = 0;
+    const ULONGLONG diskTick = GetTickCount64();
+    if (s_lastDiskTick == 0 || diskTick - s_lastDiskTick >= 10000ULL) {
+        ULARGE_INTEGER freeBytesAvailable = {};
+        ULARGE_INTEGER totalBytes = {};
+        ULARGE_INTEGER totalFreeBytes = {};
+        if (GetDiskFreeSpaceExW(kSystemRoot.c_str(), &freeBytesAvailable, &totalBytes, &totalFreeBytes) &&
+            totalBytes.QuadPart > 0) {
+            next.diskFreePercent = ClampInt(
+                static_cast<int>(totalFreeBytes.QuadPart * 100 / totalBytes.QuadPart), 0, 100);
+            s_lastDiskTick = diskTick;
         }
     }
 
@@ -136524,7 +136650,7 @@ class Renderer {
                                alpha != lastAlpha_ || (now - lastFullPaint_) > 1.0 ||
                                forceFull || structureChanged || sizeSettled || fullscreenResize;
 
-        if (sizeChanged) {
+        if (sizeChanged || !dib_) {
             if (!CreateBackingBitmap(pixelWidth, pixelHeight)) {
                 return false;
             }
@@ -136706,6 +136832,26 @@ class Renderer {
             lastUpkeepAt_ = now;
             ApplyOverlayZOrder(hwnd_, pendingUpkeepW_, pendingUpkeepH_);
         }
+    }
+
+    // Reclaim backing DIB + transient D2D caches while the island stays parked/hidden.
+    void TrimForIdle() {
+        ReleaseCachedResources();
+        transferBitmaps_.clear();
+        frameTransferBitmaps_.clear();
+        if (oldBitmap_ && memDc_) {
+            SelectObject(memDc_, oldBitmap_);
+            oldBitmap_ = nullptr;
+        }
+        if (dib_) {
+            DeleteObject(dib_);
+            dib_ = nullptr;
+        }
+        bitmapWidth_ = 0;
+        bitmapHeight_ = 0;
+        bitmapCapW_ = 0;
+        bitmapCapH_ = 0;
+        stageValid_ = false;
     }
 
     void Shutdown() {
@@ -137028,6 +137174,7 @@ class Renderer {
         idleSlotIconWidthCache_.valid = false;
         trackTitleWidthCache_.valid = false;
         idleTransferWidthCache_.valid = false;
+        for (auto& t : timeDashCache_) t = {};
 
         smallEllipsisSign_.Reset();
         textFormat_ = nullptr;
@@ -137477,6 +137624,13 @@ class Renderer {
         return geom;
     }
 
+    struct TimeDashLayoutSlot {
+        std::wstring text;
+        IDWriteTextFormat* fmt = nullptr;
+        ComPtr<IDWriteTextLayout> layout;
+        DWRITE_TEXT_METRICS metrics{};
+    };
+
     void ReleaseCachedResources() {
         brushPool_.clear();
         layerPool_.clear();
@@ -137492,6 +137646,7 @@ class Renderer {
         for (auto& s : skyRadial_) s = RadialGradientSlot{};
         swapGroupLayer_.Reset();
         for (ShapeEntry& e : shapeCache_) e = ShapeEntry{};
+        for (auto& t : timeDashCache_) t = TimeDashLayoutSlot{};
     }
 
     void BuildMaterialTokens(const Settings& settings) {
@@ -137849,8 +138004,7 @@ class Renderer {
             if (mic && settings.privacyDotsPulse && settings.micMutedDotMode == 2) {
                 red.a *= 0.55f + 0.45f * (0.5f + 0.5f * static_cast<float>(std::sin(now * 4.0)));
             }
-            ComPtr<ID2D1SolidColorBrush> redBrush;
-            target_->CreateSolidColorBrush(red, &redBrush);
+            ID2D1SolidColorBrush* redBrush = AcquireBrush(red);
             if (!micOffFormat_ && dwriteFactory_) {
                 // A small icon font just for this glyph, so it fits the dot's lane.
                 dwriteFactory_->CreateTextFormat(
@@ -137867,10 +138021,10 @@ class Renderer {
                 // E.g. a muted call: a red microphone with a slash (MicOff, EC54).
                 const wchar_t* glyph = L"\uEC54";
                 const D2D1_RECT_F box = D2D1::RectF(x - 9.0f, dotY - 9.0f, x + 9.0f, dotY + 9.0f);
-                target_->DrawTextW(glyph, 1, micOffFormat_.Get(), box, redBrush.Get(),
+                target_->DrawTextW(glyph, 1, micOffFormat_.Get(), box, redBrush,
                                    D2D1_DRAW_TEXT_OPTIONS_NONE);
             } else if (redBrush) {
-                target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x, dotY), dotR, dotR), redBrush.Get());
+                target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x, dotY), dotR, dotR), redBrush);
             }
         } else if (mic) {
             D2D1_COLOR_F micColor = settings.privacyDotsMicHex;
@@ -137935,7 +138089,7 @@ class Renderer {
     void DrawIslandShape(D2D1_RECT_F rect, float radius, bool w11Style, bool notchStyle, ID2D1Brush* brush, float strokeWidth) {
         if (!brush) return;
         if (notchStyle) {
-            auto geom = CreateNotchGeometry(rect, radius);
+            ComPtr<ID2D1Geometry> geom = GetShapeGeometry(rect, radius, true);
             if (geom) {
                 target_->DrawGeometry(geom.Get(), brush, strokeWidth);
                 return;
@@ -139307,14 +139461,13 @@ class Renderer {
             const float span = listBottom - listTop;
             const float thumbH = std::max(10.0f * scale, span * static_cast<float>(capacity) / static_cast<float>(total));
             const float y = listTop + (span - thumbH) * static_cast<float>(first) / static_cast<float>(std::max(1, total - capacity));
-            ComPtr<ID2D1SolidColorBrush> track, bar;
-            if (SUCCEEDED(target_->CreateSolidColorBrush(WithAlpha(material_.textSecondary, 0.12f * settingsOpacity_), &track)) && track) {
+            if (ID2D1SolidColorBrush* track = AcquireBrush(WithAlpha(material_.textSecondary, 0.12f * settingsOpacity_))) {
                 target_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x - 1.0f * scale, listTop, x + 1.0f * scale, listBottom),
-                                                                1.0f * scale, 1.0f * scale), track.Get());
+                                                                1.0f * scale, 1.0f * scale), track);
             }
-            if (SUCCEEDED(target_->CreateSolidColorBrush(WithAlpha(material_.textSecondary, 0.55f * settingsOpacity_), &bar)) && bar) {
+            if (ID2D1SolidColorBrush* bar = AcquireBrush(WithAlpha(material_.textSecondary, 0.55f * settingsOpacity_))) {
                 target_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x - 1.0f * scale, y, x + 1.0f * scale, y + thumbH),
-                                                                1.0f * scale, 1.0f * scale), bar.Get());
+                                                                1.0f * scale, 1.0f * scale), bar);
             }
         }
         textBrush_->SetOpacity(0.96f);
@@ -139323,7 +139476,11 @@ class Renderer {
 
     // Bluetooth tab: every connected device with the battery Windows reports, in the File Tray's row style.
     void DrawBluetoothDashboard(const SharedState& state, D2D1_RECT_F rect, const Settings& settings, float scale) {
-        if (settings.bluetoothShowBattery) g_btTabSeenAt.store(NowSeconds(), std::memory_order_relaxed);
+        if (settings.bluetoothShowBattery) {
+            const double nowSeen = NowSeconds();
+            const double prevSeen = g_btTabSeenAt.exchange(nowSeen, std::memory_order_relaxed);
+            if (g_btWakeEvent && nowSeen - prevSeen > 15.0) SetEvent(g_btWakeEvent);
+        }
         const float padX = FileTrayLayout::kPadX * scale;
         const D2D1_RECT_F headerRect = D2D1::RectF(rect.left + padX, rect.top + 18.0f * scale,
                                                    rect.right - padX, rect.top + 38.0f * scale);
@@ -139394,21 +139551,19 @@ class Renderer {
                 const float bw = 20.0f * scale, bh = 10.0f * scale;
                 const float bx = row.right - 10.0f * scale - bw - 2.0f * scale;
                 const D2D1_RECT_F body = D2D1::RectF(bx, cy - bh * 0.5f, bx + bw, cy + bh * 0.5f);
-                ComPtr<ID2D1SolidColorBrush> outline;
-                target_->CreateSolidColorBrush(WithAlpha(material_.textPrimary, 0.55f), &outline);
-                ComPtr<ID2D1SolidColorBrush> fill;
-                target_->CreateSolidColorBrush(low ? BtLowColor() : WithAlpha(material_.textPrimary, 0.85f), &fill);
+                ID2D1SolidColorBrush* outline = AcquireBrush(WithAlpha(material_.textPrimary, 0.55f));
+                ID2D1SolidColorBrush* fill = AcquireBrush(low ? BtLowColor() : WithAlpha(material_.textPrimary, 0.85f));
                 if (outline && fill) {
-                    target_->DrawRoundedRectangle(D2D1::RoundedRect(body, 2.5f * scale, 2.5f * scale), outline.Get(), 1.0f);
+                    target_->DrawRoundedRectangle(D2D1::RoundedRect(body, 2.5f * scale, 2.5f * scale), outline, 1.0f);
                     target_->FillRectangle(D2D1::RectF(body.right + 1.0f * scale, cy - 2.5f * scale,
-                                                       body.right + 2.5f * scale, cy + 2.5f * scale), outline.Get());
+                                                       body.right + 2.5f * scale, cy + 2.5f * scale), outline);
                     const float inner = (bw - 4.0f * scale) * Clamp(dev.battery / 100.0f, 0.0f, 1.0f);
                     if (inner > 0.5f) {
                         target_->FillRoundedRectangle(
                             D2D1::RoundedRect(D2D1::RectF(body.left + 2.0f * scale, body.top + 2.0f * scale,
                                                           body.left + 2.0f * scale + inner, body.bottom - 2.0f * scale),
                                               1.2f * scale, 1.2f * scale),
-                            fill.Get());
+                            fill);
                     }
                 }
                 wchar_t pct[16] = {};
@@ -139579,9 +139734,8 @@ class Renderer {
             if (hasBar) {
                 const D2D1_RECT_F track = D2D1::RectF(textLeft, card.bottom - 6.0f * scale,
                                                       textRight, card.bottom - 3.5f * scale);
-                ComPtr<ID2D1SolidColorBrush> trackBrush;
-                if (SUCCEEDED(target_->CreateSolidColorBrush(material_.raisedStrong, &trackBrush)) && trackBrush) {
-                    target_->FillRoundedRectangle(D2D1::RoundedRect(track, 1.25f * scale, 1.25f * scale), trackBrush.Get());
+                if (ID2D1SolidColorBrush* trackBrush = raisedStrongBrush_ ? raisedStrongBrush_.Get() : AcquireBrush(material_.raisedStrong)) {
+                    target_->FillRoundedRectangle(D2D1::RoundedRect(track, 1.25f * scale, 1.25f * scale), trackBrush);
                 }
 
                 const float span = (track.right - track.left) * m.fraction;
@@ -139631,31 +139785,45 @@ class Renderer {
             suffix = timeText.substr(timeText.size() - 2);
             timeText.resize(timeText.size() - 3);
         }
-        auto line = [&](const std::wstring& str, IDWriteTextFormat* fmt, float x, float y, float width,
+        auto getCachedLayout = [&](int slot, const std::wstring& str, IDWriteTextFormat* fmt) -> TimeDashLayoutSlot* {
+            if (!fmt || str.empty() || !dwriteFactory_) return nullptr;
+            TimeDashLayoutSlot& entry = timeDashCache_[slot];
+            if (!entry.layout || entry.text != str || entry.fmt != fmt) {
+                entry.layout.Reset();
+                entry.metrics = {};
+                entry.text = str;
+                entry.fmt = fmt;
+                if (FAILED(dwriteFactory_->CreateTextLayout(str.c_str(), static_cast<UINT32>(str.size()), fmt, 4096, 200, &entry.layout)) || !entry.layout) {
+                    return nullptr;
+                }
+                entry.layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                entry.layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                entry.layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                if (FAILED(entry.layout->GetMetrics(&entry.metrics)) || entry.metrics.width <= 0 || entry.metrics.height <= 0) {
+                    entry.layout.Reset();
+                    return nullptr;
+                }
+            }
+            return &entry;
+        };
+        auto line = [&](int slot, const std::wstring& str, IDWriteTextFormat* fmt, float x, float y, float width,
                         float maxHeight, D2D1_COLOR_F color) -> float {
-            if (!fmt || !paint || str.empty() || !dwriteFactory_) return 0;
-            ComPtr<IDWriteTextLayout> layout;
-            if (FAILED(dwriteFactory_->CreateTextLayout(str.c_str(), static_cast<UINT32>(str.size()), fmt, 4096, 200, &layout))) return 0;
-            layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-            layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-            DWRITE_TEXT_METRICS tm{};
-            if (FAILED(layout->GetMetrics(&tm)) || tm.width <= 0 || tm.height <= 0) return 0;
+            if (!paint) return 0;
+            TimeDashLayoutSlot* entry = getCachedLayout(slot, str, fmt);
+            if (!entry || !entry->layout) return 0;
+            const DWRITE_TEXT_METRICS& tm = entry->metrics;
             const float k = std::min({1.f, width / tm.width, maxHeight / tm.height});
             target_->SetTransform(D2D1::Matrix3x2F::Scale(k, k) *
                                   D2D1::Matrix3x2F::Translation(x - k * tm.left, y - k * (tm.top + tm.height * .5f)) * scene);
             paint->SetColor(color);
-            target_->DrawTextLayout({0, 0}, layout.Get(), paint);
+            target_->DrawTextLayout({0, 0}, entry->layout.Get(), paint);
             target_->SetTransform(scene);
             return tm.width * k;
         };
-        auto measureW = [&](const std::wstring& str, IDWriteTextFormat* fmt, float maxW, float maxH) -> float {
-            if (!fmt || str.empty() || !dwriteFactory_) return 0;
-            ComPtr<IDWriteTextLayout> layout;
-            if (FAILED(dwriteFactory_->CreateTextLayout(str.c_str(), static_cast<UINT32>(str.size()), fmt, 4096, 200, &layout))) return 0;
-            layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            DWRITE_TEXT_METRICS tm{};
-            if (FAILED(layout->GetMetrics(&tm)) || tm.width <= 0 || tm.height <= 0) return 0;
+        auto measureW = [&](int slot, const std::wstring& str, IDWriteTextFormat* fmt, float maxW, float maxH) -> float {
+            TimeDashLayoutSlot* entry = getCachedLayout(slot, str, fmt);
+            if (!entry || !entry->layout) return 0;
+            const DWRITE_TEXT_METRICS& tm = entry->metrics;
             const float k = std::min({1.f, maxW / tm.width, maxH / tm.height});
             return tm.width * k;
         };
@@ -139663,16 +139831,16 @@ class Renderer {
         const float ty = (settings.dateFirst ? 101.f : 70.f) + shift;
         const float dy = (settings.dateFirst ? 55.f : 117.f) + shift;
         const float timeMaxW = suffix.empty() ? 320.f : 276.f;
-        const float timeW = measureW(timeText, timeDashboardFormat_.Get(), timeMaxW, 80.f);
-        const float sufW = suffix.empty() ? 0.f : measureW(suffix, dateDashboardFormat_.Get(), 36.f, 23.f);
+        const float timeW = measureW(0, timeText, timeDashboardFormat_.Get(), timeMaxW, 80.f);
+        const float sufW = suffix.empty() ? 0.f : measureW(1, suffix, dateDashboardFormat_.Get(), 36.f, 23.f);
         const float totalTimeW = timeW + (suffix.empty() ? 0.f : 7.f + sufW);
         const float tx = (380.f - totalTimeW) * 0.5f;
-        const float span = line(timeText, timeDashboardFormat_.Get(), tx, ty, timeMaxW, 80.f, ink);
+        const float span = line(0, timeText, timeDashboardFormat_.Get(), tx, ty, timeMaxW, 80.f, ink);
         if (!suffix.empty()) {
-            line(suffix, dateDashboardFormat_.Get(), tx + span + 7.f, ty + 9.f, 36.f, 23.f, WithAlpha(ink, 0.78f));
+            line(1, suffix, dateDashboardFormat_.Get(), tx + span + 7.f, ty + 9.f, 36.f, 23.f, WithAlpha(ink, 0.78f));
         }
-        const float dateW = measureW(dateText, dateDashboardFormat_.Get(), 320.f, 23.f);
-        line(dateText, dateDashboardFormat_.Get(), (380.f - dateW) * 0.5f, dy, 320.f, 23.f, WithAlpha(ink, .83f));
+        const float dateW = measureW(2, dateText, dateDashboardFormat_.Get(), 320.f, 23.f);
+        line(2, dateText, dateDashboardFormat_.Get(), (380.f - dateW) * 0.5f, dy, 320.f, 23.f, WithAlpha(ink, .83f));
         target_->SetTransform(original);
 
         if (camActive || micActive || micMuted) {
@@ -140639,17 +140807,14 @@ class Renderer {
                                    textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_NONE);
                 textBrush_->SetOpacity(1.0f);
 
-                ComPtr<ID2D1SolidColorBrush> divider;
-                target_->CreateSolidColorBrush(
-                    WithAlpha(material_.hairline, material_.hairline.a * settingsOpacity_), &divider);
-                if (divider) {
+                if (ID2D1SolidColorBrush* divider = AcquireBrush(WithAlpha(material_.hairline, material_.hairline.a * settingsOpacity_))) {
                     const float divX = clockLeft + pillMetrics.clockWidth + MediaPillLayout::kSlotGap;
                     const float divW = MediaPillLayout::kDividerWidth;
                     target_->FillRoundedRectangle(
                         D2D1::RoundedRect(D2D1::RectF(divX, rect.top + MediaPillLayout::kDividerInsetY,
                                                       divX + divW, rect.bottom - MediaPillLayout::kDividerInsetY),
                                           divW * 0.5f, divW * 0.5f),
-                        divider.Get());
+                        divider);
                 }
             }
 
@@ -141735,9 +141900,9 @@ class Renderer {
         progress = Clamp(progress, 0.0f, 1.0f);
         const float thumbX = barLeft + width * progress;
 
-        ComPtr<ID2D1SolidColorBrush> accent, track;
-        if (FAILED(target_->CreateSolidColorBrush(WithAlpha(material_.accent, 1.0f), &accent)) || !accent) return;
-        if (FAILED(target_->CreateSolidColorBrush(material_.raisedStrong, &track)) || !track) return;
+        ID2D1SolidColorBrush* accent = AcquireBrush(WithAlpha(material_.accent, 1.0f));
+        ID2D1SolidColorBrush* track = raisedStrongBrush_ ? raisedStrongBrush_.Get() : AcquireBrush(material_.raisedStrong);
+        if (!accent || !track) return;
         EnsureRoundJoinStyle();
 
         // Wave strength eases toward 0 when paused and back to 1 when playing.
@@ -141760,9 +141925,8 @@ class Renderer {
         const float amp = progressAmp_;
 
         auto drawEndDot = [&](float x) {
-            ComPtr<ID2D1SolidColorBrush> dot;
-            if (SUCCEEDED(target_->CreateSolidColorBrush(WithAlpha(material_.accent, 0.9f), &dot)) && dot) {
-                target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x, cy), 1.7f, 1.7f), dot.Get());
+            if (ID2D1SolidColorBrush* dot = AcquireBrush(WithAlpha(material_.accent, 0.9f))) {
+                target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x, cy), 1.7f, 1.7f), dot);
             }
         };
 
@@ -141775,12 +141939,12 @@ class Renderer {
             if (fillRight - barLeft > 1.0f) {
                 target_->FillRoundedRectangle(
                     D2D1::RoundedRect(D2D1::RectF(barLeft, cy - half, fillRight, cy + half), half, half),
-                    accent.Get());
+                    accent);
             }
             if (barRight - trackLeft > 1.0f) {
                 target_->FillRoundedRectangle(
                     D2D1::RoundedRect(D2D1::RectF(trackLeft, cy - half, barRight, cy + half), half, half),
-                    track.Get());
+                    track);
                 drawEndDot(barRight - half);
             }
             const float tw = dragging ? 4.0f : 3.0f;
@@ -141788,7 +141952,7 @@ class Renderer {
             target_->FillRoundedRectangle(
                 D2D1::RoundedRect(D2D1::RectF(thumbX - tw * 0.5f, cy - th * 0.5f, thumbX + tw * 0.5f, cy + th * 0.5f),
                                   tw * 0.5f, tw * 0.5f),
-                accent.Get());
+                accent);
             return;
         }
 
@@ -141821,7 +141985,7 @@ class Renderer {
                     if (pts.size() > 1) sink->AddLines(pts.data() + 1, static_cast<UINT32>(pts.size() - 1));
                     sink->EndFigure(D2D1_FIGURE_END_OPEN);
                     if (SUCCEEDED(sink->Close())) {
-                        target_->DrawGeometry(path.Get(), accent.Get(), strokeW, roundJoinStyle_.Get());
+                        target_->DrawGeometry(path.Get(), accent, strokeW, roundJoinStyle_.Get());
                     }
                 }
             }
@@ -141832,26 +141996,25 @@ class Renderer {
         if (barRight - trackStart > 2.0f) {
             const float tw = wavy ? 2.2f : 2.8f;
             target_->DrawLine(D2D1::Point2F(trackStart, cy), D2D1::Point2F(barRight - 2.0f, cy),
-                              track.Get(), tw, roundJoinStyle_.Get());
+                              track, tw, roundJoinStyle_.Get());
             if (wavy) drawEndDot(barRight - 1.7f);
         }
 
         if (wavy) {
             if (dragging) {
-                ComPtr<ID2D1SolidColorBrush> halo;
-                if (SUCCEEDED(target_->CreateSolidColorBrush(WithAlpha(material_.accent, 0.22f), &halo)) && halo) {
+                if (ID2D1SolidColorBrush* halo = AcquireBrush(WithAlpha(material_.accent, 0.22f))) {
                     target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(thumbX, cy), thumbR * 2.0f, thumbR * 2.0f),
-                                         halo.Get());
+                                         halo);
                 }
             }
-            target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(thumbX, cy), thumbR, thumbR), accent.Get());
+            target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(thumbX, cy), thumbR, thumbR), accent);
         } else {
             const float tw = dragging ? 4.0f : 3.0f;
             const float th = dragging ? 22.0f : 18.0f;
             target_->FillRoundedRectangle(
                 D2D1::RoundedRect(D2D1::RectF(thumbX - tw * 0.5f, cy - th * 0.5f, thumbX + tw * 0.5f, cy + th * 0.5f),
                                   tw * 0.5f, tw * 0.5f),
-                accent.Get());
+                accent);
         }
     }
 
@@ -142403,10 +142566,10 @@ class Renderer {
         accentBrush_->SetOpacity(0.95f);
         const float coreR = std::max(0.8f, baseR * 0.58f * coreScale * (1.0f + bassPulse));
         target_->FillEllipse(D2D1::Ellipse(c, coreR, coreR), accentBrush_.Get());
-        ComPtr<ID2D1SolidColorBrush> hot;
-        if (SUCCEEDED(target_->CreateSolidColorBrush(MixColor(material_.accent, D2D1::ColorF(1, 1, 1, 1), 0.65f), &hot)) && hot) {
+        if (ID2D1SolidColorBrush* hot = AcquireBrush(MixColor(material_.accent, D2D1::ColorF(1, 1, 1, 1), 0.65f))) {
             hot->SetOpacity(0.55f + 0.35f * specKick_);
-            target_->FillEllipse(D2D1::Ellipse(c, coreR * 0.45f, coreR * 0.45f), hot.Get());
+            target_->FillEllipse(D2D1::Ellipse(c, coreR * 0.45f, coreR * 0.45f), hot);
+            hot->SetOpacity(1.0f);
         }
 
         if (burstAlpha > 0.01f) {
@@ -142426,8 +142589,7 @@ class Renderer {
         const float dir = specDir_;
 
         EnsureRoundJoinStyle();
-        ComPtr<ID2D1SolidColorBrush> hot;
-        target_->CreateSolidColorBrush(MixColor(material_.accent, D2D1::ColorF(1, 1, 1, 1), 0.6f), &hot);
+        ID2D1SolidColorBrush* hot = AcquireBrush(MixColor(material_.accent, D2D1::ColorF(1, 1, 1, 1), 0.6f));
 
         // Front position (normalised, already mirrored for "previous").
         const float front = t < 0.15f ? -0.4f : -0.4f + 1.9f * SkipEaseInOut((t - 0.15f) / 0.78f);
@@ -142474,7 +142636,7 @@ class Renderer {
             target_->DrawGeometry(path.Get(), accentBrush_.Get(), strand ? 1.1f : 1.6f, roundJoinStyle_.Get());
             if (hot && !strand) {
                 hot->SetOpacity(0.35f + 0.4f * specKick_);
-                target_->DrawGeometry(path.Get(), hot.Get(), 0.6f, roundJoinStyle_.Get());
+                target_->DrawGeometry(path.Get(), hot, 0.6f, roundJoinStyle_.Get());
             }
         }
 
@@ -142485,11 +142647,12 @@ class Renderer {
             const float a = 1.0f - Clamp((t - 0.80f) / 0.2f, 0.0f, 1.0f);
             if (front > -0.1f && front < 1.15f) {
                 hot->SetOpacity(0.85f * a);
-                target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(rect.left + xn * w, cy), 2.2f, 2.2f), hot.Get());
+                target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(rect.left + xn * w, cy), 2.2f, 2.2f), hot);
                 accentBrush_->SetOpacity(0.28f * a);
                 target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(rect.left + xn * w, cy), 5.5f, 5.5f), accentBrush_.Get());
             }
         }
+        if (hot) hot->SetOpacity(1.0f);
         accentBrush_->SetOpacity(1.0f);
     }
 
@@ -142506,8 +142669,7 @@ class Renderer {
         const float t = specT_;
         const float dir = specDir_;
 
-        ComPtr<ID2D1SolidColorBrush> hot;
-        target_->CreateSolidColorBrush(MixColor(material_.accent, D2D1::ColorF(1, 1, 1, 1), 0.7f), &hot);
+        ID2D1SolidColorBrush* hot = AcquireBrush(MixColor(material_.accent, D2D1::ColorF(1, 1, 1, 1), 0.7f));
 
         // Scan position in column units, mirrored for "previous".
         const float travel = static_cast<float>(cols) + 4.0f;
@@ -142550,7 +142712,7 @@ class Renderer {
                 const float topness = rows > 1 ? static_cast<float>(r) / (rows - 1) : 0.0f;
                 if (flash > 0.0f) {
                     // Whole column ignites, fading from the bottom up as the tail dies.
-                    ID2D1SolidColorBrush* b = (hot && flash > 0.7f && r >= rows / 2) ? hot.Get() : accentBrush_.Get();
+                    ID2D1SolidColorBrush* b = (hot && flash > 0.7f && r >= rows / 2) ? hot : accentBrush_.Get();
                     b->SetOpacity(Clamp(0.25f + 0.75f * flash, 0.0f, 1.0f) * (0.6f + 0.4f * (1.0f - topness)));
                     target_->FillRoundedRectangle(D2D1::RoundedRect(cell, rr, rr), b);
                 } else if (r < lit) {
@@ -142558,13 +142720,14 @@ class Renderer {
                     target_->FillRoundedRectangle(D2D1::RoundedRect(cell, rr, rr), accentBrush_.Get());
                 } else if (r == cap && cap >= lit && pk > 0.05f && hot) {
                     hot->SetOpacity(0.9f * colAlpha);
-                    target_->FillRoundedRectangle(D2D1::RoundedRect(cell, rr, rr), hot.Get());
+                    target_->FillRoundedRectangle(D2D1::RoundedRect(cell, rr, rr), hot);
                 } else {
                     accentBrush_->SetOpacity(0.09f * colAlpha);
                     target_->FillRoundedRectangle(D2D1::RoundedRect(cell, rr, rr), accentBrush_.Get());
                 }
             }
         }
+        if (hot) hot->SetOpacity(1.0f);
         accentBrush_->SetOpacity(1.0f);
     }
 
@@ -142912,9 +143075,9 @@ class Renderer {
         if (!CurrentSettings()->statusCountdownProgress) return;
         const float h = 2.5f;
         D2D1_RECT_F track = D2D1::RectF(left, bottom - h, right, bottom);
-        ComPtr<ID2D1SolidColorBrush> trackBrush;
-        target_->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 0.08f), &trackBrush);
-        target_->FillRoundedRectangle(D2D1::RoundedRect(track, 1.25f, 1.25f), trackBrush.Get());
+        if (ID2D1SolidColorBrush* trackBrush = AcquireBrush(D2D1::ColorF(1, 1, 1, 0.08f))) {
+            target_->FillRoundedRectangle(D2D1::RoundedRect(track, 1.25f, 1.25f), trackBrush);
+        }
         D2D1_RECT_F fill = D2D1::RectF(track.left, track.top,
                                        track.left + (track.right - track.left) * Clamp(progress, 0.0f, 1.0f),
                                        track.bottom);
@@ -142938,9 +143101,9 @@ class Renderer {
                                         rect.left + 14.0f + badgeSz, cy + badgeSz * 0.5f);
         const float br = badgeSz * 0.35f;
 
-        ComPtr<ID2D1SolidColorBrush> badgeBg;
-        target_->CreateSolidColorBrush(material_.raisedStrong, &badgeBg);
-        target_->FillRoundedRectangle(D2D1::RoundedRect(badge, br, br), badgeBg.Get());
+        if (ID2D1SolidColorBrush* badgeBg = raisedStrongBrush_ ? raisedStrongBrush_.Get() : AcquireBrush(material_.raisedStrong)) {
+            target_->FillRoundedRectangle(D2D1::RoundedRect(badge, br, br), badgeBg);
+        }
 
         if (state.clipboard.image && state.clipboard.imagePreview) {
             DrawCoverFitBitmapPixels(*state.clipboard.imagePreview,
@@ -143819,6 +143982,7 @@ class Renderer {
     ComPtr<ID2D1SolidColorBrush> micGlowBrush_;
     ComPtr<ID2D1SolidColorBrush> camDotBrush_;
     ComPtr<ID2D1SolidColorBrush> camGlowBrush_;
+    TimeDashLayoutSlot timeDashCache_[3];
     ComPtr<ID2D1SolidColorBrush> scratchColorBrush_;
     MarqueeLayoutCache marqueeTitleCache_;
     MarqueeLayoutCache marqueeCompactTitleCache_;
@@ -145850,7 +146014,7 @@ void DashboardWorker(HWND hwnd) {
             ++next.tm_mday;
             next.tm_hour = next.tm_min = next.tm_sec = 0;
             next.tm_isdst = -1;
-            const auto seconds = std::clamp<time_t>(mktime(&next) - now, 1, 15);
+            const auto seconds = std::clamp<time_t>(mktime(&next) - now, 1, 300);
             const DWORD timeout = CurrentSettings()->clipboardTab ? DWORD(seconds * 1000) : INFINITE;
             const DWORD event = WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, timeout);
             if (event == WAIT_OBJECT_0 || event == WAIT_FAILED) break;
@@ -147065,6 +147229,16 @@ DWORD WINAPI RenderThreadProc(void*) {
     double nextSystemPoll = 0.0;
     double nextBrightnessPoll = 0.0;
     double nextPrivacyPoll = 0.0;
+    double nextEndpointRetry = 0.0;
+    double parkedEnteredAt = 0.0;
+    bool prevPrivacyWanted = false;
+    bool trimmedWhileParked = false;
+    bool prevAudioCaptureNeeded = false;
+    bool prevI2InteractValid = false;
+    HMONITOR prevI2InteractMon = nullptr;
+    bool prevI2InteractVis = false;
+    bool prevI2InteractAct = false;
+    RECT prevI2InteractRect = {};
     bool wasManuallyHidden = false;
     bool wasAutoHiddenParked = false;
     bool parkedForFullscreen = false;
@@ -147108,17 +147282,25 @@ DWORD WINAPI RenderThreadProc(void*) {
                 ShowWindow(hwnd, SW_HIDE);
                 DwmBackdrop::HideAll();
                 MergedBridge::ClearI2Interaction();
+                prevI2InteractValid = false;
                 g_forceFullPaint = true;
                 g_audioCaptureNeeded.store(false, std::memory_order_relaxed);
+                prevAudioCaptureNeeded = false;
                 wasManuallyHidden = true;
+                trimmedWhileParked = false;
+                parkedEnteredAt = NowSeconds();
             }
             previousFrame = std::chrono::steady_clock::now();
-            // Fully parked: no polling, no timer wakeups — only the stop
-            // event or a posted/queued message (hotkey, settings change,
-            // clipboard update, etc.) wakes this thread while hidden. Nothing
-            // is being paced, so give the system timer resolution back.
+            // Fully parked: trim backing DIB + transient D2D/backdrop resources after 15s hidden,
+            // then wait INFINITE with zero wakeups.
             setHighResTimer(false);
-            MsgWaitForMultipleObjects(1, &g_stopEvent, FALSE, INFINITE, QS_ALLINPUT);
+            const DWORD hideWaitMs = trimmedWhileParked ? INFINITE : 15000u;
+            const DWORD hideWait = MsgWaitForMultipleObjects(1, &g_stopEvent, FALSE, hideWaitMs, QS_ALLINPUT);
+            if (hideWait == WAIT_TIMEOUT && !trimmedWhileParked) {
+                renderer->TrimForIdle();
+                DwmBackdrop::DestroyAll();
+                trimmedWhileParked = true;
+            }
             nextFrameTarget = std::chrono::steady_clock::now();
             continue;
         }
@@ -147145,6 +147327,11 @@ DWORD WINAPI RenderThreadProc(void*) {
                 // Auto-parked, so nothing is animating; same reasoning as above.
                 setHighResTimer(false);
                 if (parkedForFullscreen) {
+                    if (!trimmedWhileParked && NowSeconds() - parkedEnteredAt >= 15.0) {
+                        renderer->TrimForIdle();
+                        DwmBackdrop::DestroyAll();
+                        trimmedWhileParked = true;
+                    }
                     MsgWaitForMultipleObjects(1, &g_stopEvent, FALSE, 1500, QS_ALLINPUT);
                     const bool stillFullscreen = ShouldSuppressForForeground(hwnd);
                     g_isFullscreen.store(stillFullscreen, std::memory_order_relaxed);
@@ -147158,24 +147345,42 @@ DWORD WINAPI RenderThreadProc(void*) {
                     }
                 } else if (parkUnified) {
                     // Unified with Island 1: do NOT wake on hovering I2's dock zone.
-                    // Sleep at 0% CPU until I1 opens without another panel blocking (kWmAppI1AnchorChanged)
-                    // or an I2 popup/alert arrives.
-                    MsgWaitForMultipleObjects(1, &g_stopEvent, FALSE, INFINITE, QS_ALLINPUT);
-                    MergedBridge::I1AnchorEntry afterI1{};
-                    if (MergedBridge::QueryI1Anchor(parkMon, &afterI1) &&
-                        afterI1.visible && !afterI1.atBottom && afterI1.isOpen && !afterI1.anyPanelOpen) {
-                        g_wokenByI1.store(true, std::memory_order_release);
-                        g_autoHiddenParked = false;
+                    // Trim backing DIB + D2D caches after 15s parked, then sleep INFINITE at 0% CPU.
+                    const DWORD parkWaitMs = trimmedWhileParked ? INFINITE : 15000u;
+                    const DWORD parkRes = MsgWaitForMultipleObjects(1, &g_stopEvent, FALSE, parkWaitMs, QS_ALLINPUT);
+                    if (parkRes == WAIT_TIMEOUT && !trimmedWhileParked) {
+                        renderer->TrimForIdle();
+                        DwmBackdrop::DestroyAll();
+                        trimmedWhileParked = true;
+                    } else {
+                        MergedBridge::I1AnchorEntry afterI1{};
+                        if (MergedBridge::QueryI1Anchor(parkMon, &afterI1) &&
+                            afterI1.visible && !afterI1.atBottom && afterI1.isOpen && !afterI1.anyPanelOpen) {
+                            g_wokenByI1.store(true, std::memory_order_release);
+                            g_autoHiddenParked = false;
+                        }
                     }
                 } else {
                     // Standalone fallback: poll hover wake on I2's own dock rect.
                     const bool wakeOnHover = frameSettings->unhideOnHover;
-                    if (MsgWaitForMultipleObjects(1, &g_stopEvent, FALSE, wakeOnHover ? 150 : INFINITE,
-                                                  QS_ALLINPUT) == WAIT_TIMEOUT && wakeOnHover) {
-                        POINT pt{};
-                        RECT dock = GetIslandDockRect();
-                        if (GetCursorPos(&pt) && PtInRect(&dock, pt) && !ShouldSuppressForForeground(hwnd)) {
-                            g_autoHiddenParked = false;
+                    if (!trimmedWhileParked && wakeOnHover && NowSeconds() - parkedEnteredAt >= 15.0) {
+                        renderer->TrimForIdle();
+                        DwmBackdrop::DestroyAll();
+                        trimmedWhileParked = true;
+                    }
+                    const DWORD standWaitMs = wakeOnHover ? 150u : (trimmedWhileParked ? INFINITE : 15000u);
+                    const DWORD standRes = MsgWaitForMultipleObjects(1, &g_stopEvent, FALSE, standWaitMs, QS_ALLINPUT);
+                    if (standRes == WAIT_TIMEOUT) {
+                        if (!wakeOnHover && !trimmedWhileParked) {
+                            renderer->TrimForIdle();
+                            DwmBackdrop::DestroyAll();
+                            trimmedWhileParked = true;
+                        } else if (wakeOnHover) {
+                            POINT pt{};
+                            RECT dock = GetIslandDockRect();
+                            if (GetCursorPos(&pt) && PtInRect(&dock, pt) && !ShouldSuppressForForeground(hwnd)) {
+                                g_autoHiddenParked = false;
+                            }
                         }
                     }
                 }
@@ -147190,6 +147395,7 @@ DWORD WINAPI RenderThreadProc(void*) {
             // there's no stale pop-in animation from wherever they were
             // left off before hiding.
             wasManuallyHidden = false;
+            trimmedWhileParked = false;
             justUnhidden = true;
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             lastInteractionTime = NowSeconds();
@@ -147202,6 +147408,7 @@ DWORD WINAPI RenderThreadProc(void*) {
         if (wasAutoHiddenParked && !g_autoHiddenParked.load()) {
             // Wake smoothly via width/height springs from 0 -> target (no abrupt pop-in snap).
             wasAutoHiddenParked = false;
+            trimmedWhileParked = false;
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             lastInteractionTime = NowSeconds();
             g_layoutDirty = true;
@@ -147239,9 +147446,18 @@ DWORD WINAPI RenderThreadProc(void*) {
             UpdateBatterySnapshot();
             nextBatteryPoll = now + 15.0;
         }
-        if (!pollBusy && now >= nextPrivacyPoll) {
+        const bool privacyWanted = frameSettings->privacyDots &&
+                                   (frameSettings->privacyDotsMic || frameSettings->privacyDotsCam);
+        if (!privacyWanted) {
+            if (prevPrivacyWanted) {
+                if (g_privacyWake) SetEvent(g_privacyWake);
+                prevPrivacyWanted = false;
+            }
+        } else if (!pollBusy && (!prevPrivacyWanted || now >= nextPrivacyPoll)) {
             if (g_privacyWake) SetEvent(g_privacyWake);
-            nextPrivacyPoll = now + 2.0;  // poll every 2 s
+            // When I1's event-driven PrivacyThreadProc is active, I1 already pushes changes at 0ms.
+            nextPrivacyPoll = now + (MergedBridge::IsSharedPrivacyActive() ? 15.0 : 3.0);
+            prevPrivacyWanted = true;
         }
 
         bool timerJustCompleted = false;
@@ -147526,18 +147742,28 @@ DWORD WINAPI RenderThreadProc(void*) {
 
         if (frameSettings->brightness && !pollBusy && now >= nextBrightnessPoll) {
             UpdateBrightnessSnapshot();
-            nextBrightnessPoll = now + 0.25;
+            nextBrightnessPoll = now + (snapshot.brightness.active ? 0.25 : 1.0);
         }
 
-        if (!pollBusy && !stripActive && now >= nextSystemPoll) {
-            UpdateSystemSnapshot(hwMonitorVisible, hwMonitorVisible);
-            if (!g_endpointVolume) {
-                g_volumeEndpointStale = true;  // no audio device yet, or binding failed
+        if (!pollBusy && !stripActive) {
+            if (hwMonitorVisible) {
+                if (now >= nextSystemPoll) {
+                    UpdateSystemSnapshot(true, true);
+                    nextSystemPoll = now + 1.0;
+                }
+            } else {
+                if (g_gpuQuery != NULL) CloseGpuQuery();
+                if (g_netQuery != NULL) CloseNetQuery();
             }
-            if (!g_micEndpointVolume) {
-                g_micEndpointStale = true;  // no microphone yet, or binding failed
+            if (now >= nextEndpointRetry) {
+                if (!g_endpointVolume) {
+                    g_volumeEndpointStale = true;  // no audio device yet, or binding failed
+                }
+                if (!g_micEndpointVolume) {
+                    g_micEndpointStale = true;  // no microphone yet, or binding failed
+                }
+                nextEndpointRetry = now + 30.0;
             }
-            nextSystemPoll = now + 1.0;
         }
 
         // The measuring helpers read Settings::fontFamily (a std::wstring), so
@@ -147603,11 +147829,21 @@ DWORD WINAPI RenderThreadProc(void*) {
             secondary.reset();
         }
 
+        const bool expandedDashboard = (isHoverExpanded || pinned) && !isFullscreen;
+        const bool onMediaTab = (metricTabIdx == MediaTabIndex(*frameSettings));
+        const bool primaryMediaViewVisible =
+            primary.kind == IslandKind::Media && primary.width > 1.0f && primary.height > 1.0f &&
+            (!expandedDashboard || onMediaTab || g_tabAnimating.load(std::memory_order_relaxed));
+
         const bool mediaWaveformVisible =
             frameSettings->media && snapshot.media.playing && !stripActive &&
-            ((primary.kind == IslandKind::Media && !primary.compactTrackPopup && primary.width > 1.0f && primary.height > 1.0f) ||
+            ((primaryMediaViewVisible && !primary.compactTrackPopup) ||
              (secondary && secondary->kind == IslandKind::Media && secondary->width > 1.0f && secondary->height > 1.0f));
-        g_audioCaptureNeeded.store(mediaWaveformVisible, std::memory_order_relaxed);
+        g_audioCaptureNeeded.store(mediaWaveformVisible, std::memory_order_release);
+        if (mediaWaveformVisible && !prevAudioCaptureNeeded && g_audioWakeEvent) {
+            SetEvent(g_audioWakeEvent);
+        }
+        prevAudioCaptureNeeded = mediaWaveformVisible;
 
         float targetWidth = primary.width;
         float targetHeight = primary.height;
@@ -147757,7 +147993,16 @@ DWORD WINAPI RenderThreadProc(void*) {
                 g_trayDragOver.load(std::memory_order_relaxed) ||
                 g_trayInternalDrag.load(std::memory_order_relaxed) ||
                 g_scrubbing.load(std::memory_order_relaxed));
-            MergedBridge::SetI2Interaction(frameAnchorMon, i2VisNow, i2ActiveNow, pillRect);
+            if (!prevI2InteractValid || frameAnchorMon != prevI2InteractMon ||
+                i2VisNow != prevI2InteractVis || i2ActiveNow != prevI2InteractAct ||
+                !EqualRect(&pillRect, &prevI2InteractRect)) {
+                MergedBridge::SetI2Interaction(frameAnchorMon, i2VisNow, i2ActiveNow, pillRect);
+                prevI2InteractValid = true;
+                prevI2InteractMon = frameAnchorMon;
+                prevI2InteractVis = i2VisNow;
+                prevI2InteractAct = i2ActiveNow;
+                prevI2InteractRect = pillRect;
+            }
         }
         RouteDashboardWheel(hover && !stripActive && !ctrlHoverCT && !fullscreenSuppressed &&
                             (isHoverExpanded || pinned || g_clickExpanded.load()) &&
@@ -147772,10 +148017,9 @@ DWORD WINAPI RenderThreadProc(void*) {
             needsRender = true;
         }
 
-        // Active Monitor Tracking & dynamic DPI scaling
+        // Active Monitor Tracking & dynamic DPI scaling (reuse frameAnchorMon queried above)
         {
-            HMONITOR currentAnchor = nullptr;
-            GetAnchorWorkRect(&currentAnchor);
+            const HMONITOR currentAnchor = frameAnchorMon;
             const float currentDpi = GetMonitorDpiScale(currentAnchor);
             static HMONITOR s_lastAnchorMon = nullptr;
             static float s_lastDpi = 0.0f;
@@ -147861,7 +148105,7 @@ DWORD WINAPI RenderThreadProc(void*) {
         // is the secondary one -- and looking only at primary left its waveform
         // frozen.
         const bool mediaShown =
-            (primary.kind == IslandKind::Media && primary.width > 1.0f && primary.height > 1.0f) ||
+            primaryMediaViewVisible ||
             (secondary && secondary->kind == IslandKind::Media && secondary->width > 1.0f && secondary->height > 1.0f);
         const bool mediaAnimating =
             mediaShown && !stripActive && (snapshot.media.playing || snapshot.media.artLoading);
@@ -147917,8 +148161,8 @@ DWORD WINAPI RenderThreadProc(void*) {
             }
             double interval = 0.0;
             if (!g_skyPaused.load(std::memory_order_relaxed) && !TransferReducedMotion()) {
-                if (expandedView && now - g_transfersTabSeenAt.load(std::memory_order_relaxed) < 0.5) {
-                    interval = snapshot.traffic.items.empty() ? 1.0 / 15.0 : 1.0 / 30.0;
+                if (expandedView && !snapshot.traffic.items.empty() && now - g_transfersTabSeenAt.load(std::memory_order_relaxed) < 0.5) {
+                    interval = 1.0 / 30.0;
                 } else if (!expandedView && (primary.kind == IslandKind::Idle || primary.kind == IslandKind::Media) && frameSettings->transfersInPill) {
                     // The media pill draws only the lead's ring.
                     const size_t rings = primary.kind == IslandKind::Media ? 1 : 3;
@@ -148106,8 +148350,12 @@ DWORD WINAPI RenderThreadProc(void*) {
             ShowWindow(hwnd, SW_HIDE);
             DwmBackdrop::HideAll();
             MergedBridge::ClearI2Interaction();
+            prevI2InteractValid = false;
             g_forceFullPaint = true;
             g_audioCaptureNeeded.store(false, std::memory_order_relaxed);
+            prevAudioCaptureNeeded = false;
+            trimmedWhileParked = false;
+            parkedEnteredAt = now;
             setHighResTimer(false);
             continue;
         }
@@ -148173,13 +148421,13 @@ DWORD WINAPI RenderThreadProc(void*) {
         if (!needsRender) {
             // Nothing changed on screen. MsgWaitForMultipleObjects wakes at 0ms on any
             // Windows message (I1 anchor updates, hotkeys, media/toast events, mouse input)
-            // or g_stopEvent, so a settled idle island sleeps at 10-20Hz instead of 60Hz.
+            // or g_stopEvent, so a settled idle island sleeps at ~7-12Hz instead of 20-60Hz.
             const bool settledCollapsedUnified =
                 frameSettings->anchorBelowI1 && frameSettings->unifiedWithI1 &&
                 !isHoverExpanded && !pinned && !isTransientAlert && !springsAnimating;
             const DWORD idleWaitMs =
                 springsAnimating ? 16u
-                : (settledCollapsedUnified ? 100u : 50u);
+                : (settledCollapsedUnified ? 150u : 80u);
             MsgWaitForMultipleObjects(1, &g_stopEvent, FALSE, idleWaitMs, QS_ALLINPUT);
             nextFrameTarget = std::chrono::steady_clock::now();
         } else if (springsAnimating && frameSettings->targetFps <= 0 && SUCCEEDED(DwmFlush())) {
@@ -148195,7 +148443,7 @@ DWORD WINAPI RenderThreadProc(void*) {
             auto nowTime = std::chrono::steady_clock::now();
             if (nowTime < nextFrameTarget) {
                 double remainingMs = std::chrono::duration<double, std::milli>(nextFrameTarget - nowTime).count();
-                if (remainingMs >= 1.5) {
+                if (remainingMs >= 1.0) {
                     // Sleep for the bulk of the remaining time using OS event wait (zero CPU usage)
                     WaitForSingleObject(g_stopEvent, static_cast<DWORD>(remainingMs - 0.5));
                 }
@@ -148443,8 +148691,8 @@ void HandleTransferFinishes(std::vector<TrafficCollect::Finish> finishes, const 
 }
 
 DWORD WINAPI TrafficThreadProc(void*) {
-    WaitForSingleObject(g_stopEvent, 2500);   // let the island come up first
-    winrt::init_apartment(winrt::apartment_type::multi_threaded);
+    if (WaitForSingleObject(g_stopEvent, 2500) != WAIT_TIMEOUT) return 0;   // let the island come up first
+    bool winrtInited = false;
     {
         TrafficCollect::Collector collector;
         bool running = false;
@@ -148456,6 +148704,8 @@ DWORD WINAPI TrafficThreadProc(void*) {
                 storageFile = std::wstring(base) + L"\\i2_transfers.dat";
             }
         }
+        HANDLE waitHandles[2] = {g_stopEvent, g_trafficWakeEvent};
+        const DWORD waitCount = g_trafficWakeEvent ? 2u : 1u;
         while (WaitForSingleObject(g_stopEvent, 0) == WAIT_TIMEOUT) {
             const ULONGLONG started = GetTickCount64();
             const Settings settings = GetSettingsCopy();
@@ -148470,18 +148720,25 @@ DWORD WINAPI TrafficThreadProc(void*) {
                     std::lock_guard lock(g_transferArtMutex);
                     g_transferArt.clear();
                 }
-                if (WaitForSingleObject(g_stopEvent, 3000) == WAIT_OBJECT_0) break;   // settings are polled
+                const DWORD res = WaitForMultipleObjects(waitCount, waitHandles, FALSE, INFINITE);
+                if (res == WAIT_OBJECT_0 || res == WAIT_FAILED) break;
                 continue;
+            }
+            if (!winrtInited) {
+                winrt::init_apartment(winrt::apartment_type::multi_threaded);
+                winrtInited = true;
             }
             if (!running) {
                 if (!collector.Init()) Wh_Log(L"Transfers: no per-app byte counters in this host. Using available taskbar and file progress.");
                 running = true;
             }
+            const bool tabRecent = (NowSeconds() - g_transfersTabSeenAt.load(std::memory_order_relaxed)) < 2.5;
             TrafficCollect::Options options;
             options.threshold = settings.transferThreshold;
             options.muted = settings.transferMuted;
             options.storageFile = storageFile;
             options.keepHistory = settings.transferHistory;
+            options.tabVisible = tabRecent;
             collector.Tick(options);
             if (g_transferClearHistory.exchange(false)) collector.ClearHistory();
             TrafficCollect::Snapshot snapshot = collector.Get();
@@ -148494,22 +148751,26 @@ DWORD WINAPI TrafficThreadProc(void*) {
             HandleTransferFinishes(collector.TakeFinishes(), settings);
             const ULONGLONG spent = GetTickCount64() - started;
             const bool parkedIdle = !anyTransferActive && g_autoHiddenParked.load(std::memory_order_relaxed);
-            const bool tabRecent = (NowSeconds() - g_transfersTabSeenAt.load(std::memory_order_relaxed)) < 2.0;
             const ULONGLONG targetPeriodMs =
                 (anyTransferActive || tabRecent) ? 1000ULL
-                : (parkedIdle ? 4000ULL : 2000ULL);
+                : (parkedIdle ? 5000ULL : 3000ULL);
             const DWORD waitMs = spent >= targetPeriodMs ? 50u : static_cast<DWORD>(targetPeriodMs - spent);
-            if (WaitForSingleObject(g_stopEvent, waitMs) != WAIT_TIMEOUT) break;
+            const DWORD res = WaitForMultipleObjects(waitCount, waitHandles, FALSE, waitMs);
+            if (res == WAIT_OBJECT_0 || res == WAIT_FAILED) break;
         }
         collector.Shutdown();
     }
-    winrt::uninit_apartment();
+    if (winrtInited) winrt::uninit_apartment();
     return 0;
 }
 
 bool StartThreads() {
     g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_mediaRefreshEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    g_audioWakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    g_trafficWakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    g_notifWakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    g_btWakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!g_stopEvent) {
         return false;
     }
@@ -148541,6 +148802,7 @@ bool StopThreads() {
     if (g_stopEvent) {
         SetEvent(g_stopEvent);
     }
+    ++g_bluetoothConnectGeneration;
     g_running = false;
     WaitClipCopyThread();    // a received image being prepared for the clipboard
 
@@ -148573,6 +148835,22 @@ bool StopThreads() {
     if (g_mediaRefreshEvent) {
         CloseHandle(g_mediaRefreshEvent);
         g_mediaRefreshEvent = nullptr;
+    }
+    if (g_audioWakeEvent) {
+        CloseHandle(g_audioWakeEvent);
+        g_audioWakeEvent = nullptr;
+    }
+    if (g_trafficWakeEvent) {
+        CloseHandle(g_trafficWakeEvent);
+        g_trafficWakeEvent = nullptr;
+    }
+    if (g_notifWakeEvent) {
+        CloseHandle(g_notifWakeEvent);
+        g_notifWakeEvent = nullptr;
+    }
+    if (g_btWakeEvent) {
+        CloseHandle(g_btWakeEvent);
+        g_btWakeEvent = nullptr;
     }
     return true;
 }

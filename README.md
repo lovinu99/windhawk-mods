@@ -2,7 +2,7 @@
 
 > **Mod ID:** `window-island` · **Version:** 3.5.0 · **Author:** lovinu99 · **License:** GPL-3.0
 
-A merged single-process Windhawk mod that brings **Mac Island & Dock** + **Dynamic Island** to Windows, unified under one shared theme system (`SharedTheme`). It replaces two separate mods (`Mac Island & Dock` v3.5.0 by caliberda and `Dynamic Island for Windows` v1.5.0 by Himanshu / devcode90) plus Taskbar XAML / FlyoutFrame hook patterns by m417z into a single `mod.wh.cpp` (~148,969 lines), running as one `windhawk.exe -tool-mod` process alongside `explorer.exe`.
+A merged single-process Windhawk mod that brings **Mac Island & Dock** + **Dynamic Island** to Windows, unified under one shared theme system (`SharedTheme`). It replaces two separate mods (`Mac Island & Dock` v3.5.0 by caliberda and `Dynamic Island for Windows` v1.5.0 by Himanshu / devcode90) plus Taskbar XAML / FlyoutFrame hook patterns by m417z into a single `mod.wh.cpp` (~149,270 lines), running as one `windhawk.exe -tool-mod` process alongside `explorer.exe`.
 
 ---
 
@@ -37,7 +37,7 @@ The merged mod is distributed under **GPL-3.0**. The MIT-licensed I2 portions re
 * **Compact Track-Change Pill + Unified Avatar Spinner** — 44×sizeScale compact pill, width scales to track length (156–320px × sizeScale), single avatar spinner logic shared between expanded (64×64) and compact (32×32) states.
 * **Shared Runtime Bridge** (`MergedBridge`) — live anchors, hover/menu gap I2→I1, shared COM (WIC/DWrite/MTA audio enumerator), privacy, usage, power, clipboard, WNF DND, SMTC media, toast WNF wake, keyboard hook coordination.
 * **Win11 24H2/25H2 Dock Thumbnail positioning** — `dock.thumbnailOffset` (-80..80 DIP) via `FlyoutFrame::UpdateFlyoutPosition` + `MapWindowPoints` hooks on `Taskbar.View.dll`.
-* **Performance / memory optimizations** — merged process (~30–60 MB RAM saved), D2D brush/gradient pooling, dirty-check anchor publish, idle 10–20 Hz render wait, UIA/ReadTaskbar gating, Bluetooth 2s/5s polling, traffic proxy release after 60 ticks, `-2` background threads, `-1` WNF subscription, `-1` duplicate `WH_KEYBOARD_LL`.
+* **Performance / memory optimizations** — merged process (~30–60 MB RAM saved), D2D brush/gradient/layout/geometry pooling + 15s parked `TrimForIdle` (reclaims DIB/D2D/backdrop), dirty-check anchor & interaction publish, NIC-first `TrafficCollect` idle gate (releases ~200–350 `OpenProcess` handles after 15 idle ticks, lazy WMI/BITS `BackgroundJobs` with 60s reset, 20-tick UIA release, gated WinRT Store/Metered), zero-wake `INFINITE` idle events for Audio/Traffic/Notification/Bluetooth threads, settings-gated Bluetooth `DeviceWatcher`s, active-tab Media/HW Monitor/Transfers CPU gating, dead `foregroundTitle` removal, `-2` background threads, `-1` WNF subscription, `-1` duplicate `WH_KEYBOARD_LL`.
 
 ---
 
@@ -85,4 +85,4 @@ Then reload the mod in Windhawk Settings. Do **not** commit `mod.wh - Copy.cpp` 
 
 ---
 
-**Note:** This repo contains documentation only for the merged mod. The full `mod.wh.cpp` (148,969 lines) lives in the Windhawk Editor workspace. Do not scan `mod.wh.cpp` blindly — use `docs/00-INDEX.md` to route to exact line ranges.
+**Note:** This repo contains the merged mod (`mod.wh.cpp`, ~149,270 lines) and its AI-agent architecture docs. Do not scan `mod.wh.cpp` blindly — use `docs/00-INDEX.md` to route to exact line ranges.
